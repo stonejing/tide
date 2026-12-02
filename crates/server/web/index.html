@@ -29,6 +29,8 @@ button.primary:hover { filter: brightness(1.08); }
 button.link { border: none; background: none; padding: 2px 6px; color: var(--muted); }
 button.link:hover { color: var(--accent); background: none; }
 button.danger:hover { color: var(--danger); }
+a.link-a { color: var(--muted); text-decoration: none; padding: 2px 6px; }
+a.link-a:hover { color: var(--accent); }
 .hidden { display: none !important; }
 
 /* login */
@@ -96,6 +98,48 @@ dialog .head { padding: 14px 18px; border-bottom: 1px solid var(--line); display
 dialog .head b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 dialog .body { max-height: 60vh; overflow: auto; }
 .toast { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); background: var(--text); color: var(--panel); padding: 8px 16px; border-radius: 8px; z-index: 30; box-shadow: var(--shadow); }
+
+/* preview */
+dialog.viewer { width: min(1040px, calc(100vw - 24px)); height: calc(100vh - 24px); max-height: none; max-width: none; display: none; flex-direction: column; }
+dialog.viewer[open] { display: flex; }
+dialog.viewer .head a.link { color: var(--muted); text-decoration: none; padding: 2px 6px; }
+dialog.viewer .head a.link:hover { color: var(--accent); }
+dialog.viewer .body { flex: 1; max-height: none; overflow: auto; }
+dialog.viewer .body.center { display: grid; place-items: center; background: var(--bg); padding: 12px; }
+dialog.viewer .body.flush { overflow: hidden; }
+.pv-img { max-width: 100%; max-height: calc(100vh - 110px); object-fit: contain; }
+.pv-media { max-width: 100%; max-height: calc(100vh - 110px); }
+.pv-frame { width: 100%; height: 100%; border: 0; display: block; }
+.pv-text { margin: 0; padding: 16px 20px; white-space: pre-wrap; word-break: break-word; tab-size: 4;
+  font: 13px/1.6 ui-monospace, "Cascadia Code", Consolas, "Microsoft YaHei Mono", monospace; }
+a.btn { display: inline-block; text-decoration: none; border-radius: 8px; padding: 6px 14px; border: 1px solid var(--line); color: var(--text); }
+a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.md { max-width: 860px; margin: 0 auto; padding: 24px 32px 48px; line-height: 1.75; font-size: 15px; overflow-wrap: break-word; }
+.md > :first-child { margin-top: 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { line-height: 1.3; margin: 1.6em 0 .6em; font-weight: 650; }
+.md h1 { font-size: 1.9em; padding-bottom: .3em; border-bottom: 1px solid var(--line); }
+.md h2 { font-size: 1.45em; padding-bottom: .25em; border-bottom: 1px solid var(--line); }
+.md h3 { font-size: 1.2em; } .md h4 { font-size: 1.05em; } .md h5, .md h6 { font-size: 1em; color: var(--muted); }
+.md p, .md ul, .md ol, .md blockquote, .md pre, .md .tbl { margin: 0 0 1em; }
+.md ul, .md ol { padding-left: 1.8em; }
+.md li + li { margin-top: .25em; }
+.md li > ul, .md li > ol { margin: .25em 0 0; }
+.md li.task { list-style: none; margin-left: -1.4em; }
+.md li.task input { margin: 0 .4em 0 0; vertical-align: -1px; }
+.md a { color: var(--accent); text-decoration: none; }
+.md a:hover { text-decoration: underline; }
+.md code { font: .88em ui-monospace, "Cascadia Code", Consolas, monospace; background: var(--hover); border-radius: 5px; padding: .15em .4em; }
+.md pre { background: var(--hover); border-radius: 8px; padding: 12px 16px; overflow: auto; line-height: 1.55; }
+.md pre code { background: none; padding: 0; font-size: 13px; }
+.md blockquote { border-left: 4px solid var(--line); padding: 0 1em; color: var(--muted); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1.8em 0; }
+.md img { max-width: 100%; border-radius: 4px; }
+.md .tbl { overflow-x: auto; }
+.md table { border-collapse: collapse; width: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: 6px 12px; white-space: normal; }
+.md th { background: var(--hover); color: var(--text); text-transform: none; letter-spacing: 0; font-size: 14px; }
+.md tr:hover { background: none; }
+@media (max-width: 640px) { .md { padding: 16px; } }
 @media (max-width: 640px) {
   .hide-sm { display: none; }
   .tabs { margin-left: 0; }
@@ -175,6 +219,15 @@ dialog .body { max-height: 60vh; overflow: auto; }
 <dialog id="hist">
   <div class="head"><b id="histTitle"></b><button class="link" id="histClose">关闭</button></div>
   <div class="body"><table><thead><tr><th>版本</th><th class="num">大小</th><th class="num">修改时间</th><th></th></tr></thead><tbody id="histRows"></tbody></table><p style="margin:8px 0 0;font-size:12px;color:var(--muted)">每个文件保留最近 10 个历史版本</p></div>
+</dialog>
+
+<dialog id="viewer" class="viewer">
+  <div class="head"><b id="vTitle"></b>
+    <a class="link" id="vNewTab" target="_blank" rel="noopener">新标签页打开</a>
+    <a class="link" id="vDownload" download>下载</a>
+    <button class="link" id="vHist">历史</button>
+    <button class="link" id="vClose">关闭</button></div>
+  <div class="body" id="vBody"></div>
 </dialog>
 
 <script>
@@ -261,17 +314,18 @@ function render() {
       <td class="acts"><button class="link danger" data-rmdir="${esc(sub(f.name))}">删除</button></td></tr>`;
   }
   for (const f of listing.files.filter((f) => match(f.name))) {
-    html += `<tr><td class="name"><a href="${fileUrl(f.path)}" download><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
+    html += `<tr><td class="name"><a href="${fileUrl(f.path, "&inline=1")}" data-view="${esc(f.path)}" data-size="${f.size}"><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
       <td class="num hide-sm">${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
-      <td class="acts"><button class="link" data-open="${esc(f.path)}">打开</button><button class="link" data-hist="${esc(f.path)}">历史</button><button class="link danger" data-rm="${esc(f.path)}">删除</button></td></tr>`;
+      <td class="acts"><a class="link-a" href="${fileUrl(f.path)}" download>下载</a><button class="link" data-hist="${esc(f.path)}">历史</button><button class="link danger" data-rm="${esc(f.path)}">删除</button></td></tr>`;
   }
   $("rows").innerHTML = html;
   $("empty").classList.toggle("hidden", html !== "");
 }
 
 $("rows").onclick = async (e) => {
+  const v = e.target.closest("a[data-view]");
+  if (v && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); preview(v.dataset.view, +v.dataset.size); return; }
   const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.open) window.open(fileUrl(b.dataset.open, "&inline=1"), "_blank", "noopener");
   if (b.dataset.hist) showHistory(b.dataset.hist);
   if (b.dataset.rm && confirm(`删除「${b.dataset.rm}」？\n可以在回收站里恢复。`)) {
     await api("/api/remove", { method: "POST", body: JSON.stringify({ path: b.dataset.rm }) }).catch((e) => toast(e.message));
@@ -433,6 +487,313 @@ zone.addEventListener("drop", async (e) => {
   enqueue(out);
 });
 window.addEventListener("beforeunload", (e) => { if (active || queue.length) { e.preventDefault(); e.returnValue = ""; } });
+
+// ---- preview ----
+// Files open in the page: Markdown rendered here in the browser, text and
+// code as is, images, PDF, audio and video by the browser itself.
+const KIND = {};
+for (const e of "md markdown mdown mkd".split(" ")) KIND[e] = "md";
+for (const e of "png jpg jpeg gif webp avif svg bmp ico".split(" ")) KIND[e] = "img";
+for (const e of "mp4 m4v webm mov".split(" ")) KIND[e] = "video";
+for (const e of "mp3 m4a flac wav ogg oga opus aac".split(" ")) KIND[e] = "audio";
+KIND.pdf = "pdf";
+for (const e of ("txt text log csv tsv json jsonl ndjson toml yaml yml ini cfg conf env properties rs py pyw js mjs cjs ts tsx jsx "
+  + "c h cc cpp cxx hpp hh go java kt kts scala swift m mm cs fs vb sh bash zsh fish ps1 psm1 bat cmd sql html htm xhtml css scss "
+  + "sass less xml xsl svgz vue svelte lua rb php pl r jl dart zig nim ex exs erl hs ml clj tex bib rst adoc org diff patch "
+  + "gitignore gitattributes editorconfig dockerfile makefile cmake gradle nsi srt vtt").split(" ")) KIND[e] = "text";
+const extOf = (p) => {
+  const name = p.split("/").pop().toLowerCase();
+  const m = name.match(/\.([^.]+)$/);
+  return m ? m[1] : name; // Makefile, Dockerfile
+};
+const kindOf = (p) => KIND[extOf(p)] || null;
+const TEXT_LIMIT = 8 * 1024 * 1024;
+let viewing = null;
+
+// Decodes text as UTF-8, or as GB18030 (GBK) when it is not valid UTF-8.
+function decode(buf) {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buf); }
+  catch { try { return new TextDecoder("gb18030").decode(buf); } catch { return new TextDecoder().decode(buf); } }
+}
+
+async function preview(path, bytes) {
+  const kind = kindOf(path);
+  viewing = path;
+  const name = path.split("/").pop();
+  $("vTitle").textContent = name;
+  $("vTitle").title = path;
+  $("vDownload").href = fileUrl(path);
+  $("vNewTab").href = fileUrl(path, "&inline=1");
+  const body = $("vBody");
+  body.className = "body";
+  body.scrollTop = 0;
+  if (!$("viewer").open) $("viewer").showModal();
+  const url = fileUrl(path, "&inline=1");
+  if (!kind) {
+    body.innerHTML = `<div class="empty">这种文件不能在网页里预览。<br><br><a class="btn primary" href="${fileUrl(path)}" download>下载 ${esc(name)}</a></div>`;
+    return;
+  }
+  if (kind === "img") { body.classList.add("center"); body.innerHTML = `<img class="pv-img" src="${url}" alt="${esc(name)}">`; return; }
+  if (kind === "pdf") { body.classList.add("flush"); body.innerHTML = `<iframe class="pv-frame" src="${url}" title="${esc(name)}"></iframe>`; return; }
+  if (kind === "video") { body.classList.add("center"); body.innerHTML = `<video class="pv-media" src="${url}" controls autoplay></video>`; return; }
+  if (kind === "audio") { body.classList.add("center"); body.innerHTML = `<audio src="${url}" controls autoplay></audio>`; return; }
+
+  if (bytes > TEXT_LIMIT) {
+    body.innerHTML = `<div class="empty">文件太大（${size(bytes)}），不在网页里预览。<br><br><a class="btn primary" href="${fileUrl(path)}" download>下载</a></div>`;
+    return;
+  }
+  body.innerHTML = `<div class="empty">加载中…</div>`;
+  let text;
+  try {
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (res.status === 401) { $("viewer").close(); showLogin(); return; }
+    if (!res.ok) throw new Error(res.status === 404 ? "文件不存在" : res.statusText);
+    const len = +res.headers.get("Content-Length");
+    if (len > TEXT_LIMIT) throw new Error(`文件太大（${size(len)}）`);
+    text = decode(await res.arrayBuffer());
+  } catch (e) {
+    if (viewing === path) body.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    return;
+  }
+  if (viewing !== path) return; // Another file was opened meanwhile.
+  if (kind === "md") {
+    body.innerHTML = `<article class="md">${md(text, mdCtx(path))}</article>`;
+  } else {
+    if (/\.json$/i.test(path) && text.length < 2e6) {
+      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {} // Shown as is when not valid.
+    }
+    body.innerHTML = `<pre class="pv-text">${esc(text)}</pre>`;
+  }
+}
+
+$("vClose").onclick = () => $("viewer").close();
+$("viewer").addEventListener("close", () => { viewing = null; $("vBody").innerHTML = ""; });
+$("vHist").onclick = () => { if (viewing) showHistory(viewing); };
+$("vBody").onclick = (e) => {
+  const a = e.target.closest("a");
+  if (!a) return;
+  if (a.dataset.anchor !== undefined) {
+    e.preventDefault();
+    const el = $("vBody").querySelector(`[id="${CSS.escape(a.dataset.anchor)}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth" });
+  } else if (a.dataset.preview !== undefined && kindOf(a.dataset.preview)) {
+    e.preventDefault();
+    preview(a.dataset.preview, 0);
+  }
+};
+
+// ---- markdown ----
+// CommonMark's common parts and GitHub's tables, task lists and
+// strikethrough. Raw HTML in the source is shown as text, never run.
+const unesc = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, c) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[c]));
+
+function mdCtx(path) {
+  const base = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  const slugs = new Map();
+  const resolve = (u) => {
+    let p = u;
+    try { p = decodeURIComponent(u); } catch {}
+    const parts = p.startsWith("/") ? [] : base ? base.split("/") : [];
+    for (const s of p.split("/")) {
+      if (s === "..") parts.pop();
+      else if (s && s !== ".") parts.push(s);
+    }
+    return parts.join("/");
+  };
+  const external = (u) => /^(https?:|mailto:)/i.test(u);
+  const scheme = (u) => /^[a-z][\w+.-]*:/i.test(u);
+  return {
+    src(raw) {
+      const u = unesc(raw);
+      if (external(u) || /^data:image\//i.test(u)) return esc(u);
+      if (scheme(u)) return "";
+      return esc(fileUrl(resolve(u.split(/[?#]/)[0]), "&inline=1"));
+    },
+    // An opening tag for a link to `raw` (escaped), or "" when not allowed.
+    open(raw) {
+      const u = unesc(raw);
+      if (u.startsWith("#")) return `<a href="#" data-anchor="${esc(u.slice(1))}">`;
+      if (external(u)) return `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">`;
+      if (scheme(u)) return "";
+      const target = resolve(u.split(/[?#]/)[0]);
+      return `<a href="${esc(fileUrl(target, "&inline=1"))}" target="_blank" rel="noopener" data-preview="${esc(target)}">`;
+    },
+    slug(t) {
+      const s = t.toLowerCase().trim().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-");
+      const n = slugs.get(s) || 0;
+      slugs.set(s, n + 1);
+      return esc(n ? `${s}-${n}` : s);
+    },
+  };
+}
+
+function emph(s) {
+  return s
+    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\p{L}\p{N}_])__(?=\S)([\s\S]*?\S)__(?![\p{L}\p{N}_])/gu, "$1<strong>$2</strong>")
+    .replace(/\*(?=\S)([\s\S]*?\S)\*/g, "<em>$1</em>")
+    .replace(/(^|[^\p{L}\p{N}_])_(?=\S)([\s\S]*?\S)_(?![\p{L}\p{N}_])/gu, "$1<em>$2</em>")
+    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>");
+}
+
+function mdInline(src, ctx) {
+  const held = [];
+  const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
+  let s = src;
+  // Code spans and backslash escapes first: nothing inside them is markup.
+  s = s.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, t, c) => hold(`<code>${esc(/^ .* $/.test(c) ? c.slice(1, -1) : c)}</code>`));
+  s = s.replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, (_, c) => hold(esc(c)));
+  s = esc(s);
+  s = s.replace(/!\[([^\]]*)\]\(\s*([^\s)]+)(?:\s+&quot;(.*?)&quot;)?\s*\)/g, (_, alt, url, title) => {
+    const src = ctx.src(url);
+    return src ? hold(`<img src="${src}" alt="${alt}"${title ? ` title="${title}"` : ""} loading="lazy">`) : alt;
+  });
+  s = s.replace(/\[((?:[^\][]|\[[^\]]*\])+)\]\(\s*([^\s)]+)(?:\s+&quot;(.*?)&quot;)?\s*\)/g, (_, text, url) => {
+    const tag = ctx.open(url);
+    return tag ? hold(tag) + emph(text) + hold("</a>") : text;
+  });
+  s = s.replace(/&lt;((?:https?|mailto):[^\s&]+)&gt;/g, (_, u) => hold(ctx.open(u) + u + "</a>"));
+  s = s.replace(/(^|[\s(（])(https?:\/\/[^\s<\u0000]+[^\s<\u0000.,;:!?)'"。，；：！？）])/g, (_, pre, u) => pre + hold(ctx.open(u) + u + "</a>"));
+  s = emph(s);
+  s = s.replace(/( {2,}|\\)\n/g, "<br>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => held[+i]).replace(/\u0000(\d+)\u0000/g, (_, i) => held[+i]);
+}
+
+const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])(?:[ \t]+(.*)|$)/;
+
+function mdBlocks(lines, ctx) {
+  let out = "";
+  const para = [];
+  const flush = () => { if (para.length) { out += `<p>${mdInline(para.join("\n"), ctx)}</p>`; para.length = 0; } };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) { flush(); i++; continue; }
+    if ((m = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/))) {
+      flush();
+      const fence = m[1], code = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith(fence)) code.push(lines[i++]);
+      i++;
+      out += `<pre><code${m[2] ? ` class="lang-${esc(m[2])}"` : ""}>${esc(code.join("\n"))}</code></pre>`;
+      continue;
+    }
+    if ((m = line.match(/^ {0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$/))) {
+      flush();
+      const n = m[1].length, t = m[2] || "";
+      out += `<h${n} id="${ctx.slug(t)}">${mdInline(t, ctx)}</h${n}>`;
+      i++;
+      continue;
+    }
+    if (para.length && /^ {0,3}(=+|-+)\s*$/.test(line)) {
+      const n = line.trim()[0] === "=" ? 1 : 2, t = para.join("\n");
+      para.length = 0;
+      out += `<h${n} id="${ctx.slug(t)}">${mdInline(t, ctx)}</h${n}>`;
+      i++;
+      continue;
+    }
+    if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out += "<hr>"; i++; continue; }
+    if (/^ {0,3}>/.test(line)) {
+      flush();
+      const q = [];
+      while (i < lines.length && lines[i].trim() && (/^ {0,3}>/.test(lines[i]) || q.length)) {
+        q.push(lines[i].replace(/^ {0,3}> ?/, ""));
+        i++;
+      }
+      out += `<blockquote>${mdBlocks(q, ctx)}</blockquote>`;
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      flush();
+      const cells = (l) => l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim());
+      const align = cells(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
+      const head = cells(line);
+      const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${mdInline(c || "", ctx)}</${tag}>`;
+      let t = `<table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>`;
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        const r = cells(lines[i++]);
+        t += `<tr>${head.map((_, k) => td("td", r[k], k)).join("")}</tr>`;
+      }
+      out += `<div class="tbl">${t}</tbody></table></div>`;
+      continue;
+    }
+    if ((m = line.match(ITEM))) {
+      flush();
+      const ordered = /\d/.test(m[2]);
+      const start = ordered ? parseInt(m[2], 10) : 1;
+      const indent = m[1].length;
+      const items = [];
+      let cur = null, loose = false;
+      while (i < lines.length) {
+        const l = lines[i];
+        const mm = l.match(ITEM);
+        if (mm && mm[1].length <= indent + 1 && /\d/.test(mm[2]) === ordered) {
+          cur = { lines: [mm[3] || ""], pad: mm[1].length + mm[2].length + 1 };
+          items.push(cur);
+          i++;
+          continue;
+        }
+        if (!l.trim()) {
+          const next = lines[i + 1];
+          const nm = next !== undefined && next.match(ITEM);
+          if (next !== undefined && (/^\s{2,}\S/.test(next) || (nm && nm[1].length <= indent + 1 && /\d/.test(nm[2]) === ordered))) {
+            cur.lines.push("");
+            loose = true;
+            i++;
+            continue;
+          }
+          break;
+        }
+        if (/^\s+\S/.test(l)) { cur.lines.push(l.replace(new RegExp(`^ {0,${cur.pad}}`), "")); i++; continue; }
+        // A lazy continuation of the item's paragraph.
+        if (cur.lines[cur.lines.length - 1].trim() && !/^ {0,3}(#|>|`{3}|~{3}|([-*_])(\s*\2){2,}\s*$)/.test(l) && !ITEM.test(l)) {
+          cur.lines.push(l);
+          i++;
+          continue;
+        }
+        break;
+      }
+      const tag = ordered ? "ol" : "ul";
+      out += `<${tag}${start !== 1 ? ` start="${start}"` : ""}>`;
+      for (const it of items) {
+        let box = "";
+        const t = it.lines[0].match(/^\[([ xX])\][ \t]+(.*)$/);
+        if (t) {
+          box = `<input type="checkbox" disabled${t[1] === " " ? "" : " checked"}> `;
+          it.lines[0] = t[2];
+        }
+        let inner = mdBlocks(it.lines, ctx);
+        if (!loose) inner = inner.replace(/^<p>([\s\S]*?)<\/p>/, "$1");
+        else if (box) inner = inner.replace(/^<p>/, "<p>" + box), box = "";
+        out += `<li${t ? ' class="task"' : ""}>${box}${inner}</li>`;
+      }
+      out += `</${tag}>`;
+      continue;
+    }
+    if (/^ {4}/.test(line) && !para.length) {
+      const code = [];
+      while (i < lines.length && (/^ {4}/.test(lines[i]) || (!lines[i].trim() && /^ {4}/.test(lines[i + 1] || "")))) code.push(lines[i++].slice(4));
+      out += `<pre><code>${esc(code.join("\n"))}</code></pre>`;
+      continue;
+    }
+    para.push(line.replace(/^ {0,3}/, ""));
+    i++;
+  }
+  flush();
+  return out;
+}
+
+function md(text, ctx) {
+  const lines = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n");
+  // YAML front matter.
+  if (lines[0] === "---") {
+    const end = lines.indexOf("---", 1);
+    if (end > 0) lines.splice(0, end + 1);
+  }
+  return mdBlocks(lines, ctx);
+}
 
 // ---- start ----
 async function start() {

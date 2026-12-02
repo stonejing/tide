@@ -196,8 +196,15 @@ struct FileQuery {
     path: String,
     /// A version from the history instead of the current one.
     version: Option<i64>,
+    /// Shown in the browser rather than saved: `1` or `true`.
     #[serde(default)]
-    inline: bool,
+    inline: Option<String>,
+}
+
+impl FileQuery {
+    fn inline(&self) -> bool {
+        matches!(self.inline.as_deref(), Some("1" | "true"))
+    }
 }
 
 async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<FileQuery>) -> ApiResult<Response> {
@@ -231,19 +238,24 @@ async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Qu
     let name = entry.path.rsplit('/').next().unwrap_or("file");
     let disposition = format!(
         "{}; filename*=UTF-8''{}",
-        if q.inline { "inline" } else { "attachment" },
+        if q.inline() { "inline" } else { "attachment" },
         percent_encode(name)
     );
     let mut resp = Body::from_stream(stream).into_response();
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(name)));
+    let mime = content_type(name);
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(entry.size));
     if let Ok(v) = HeaderValue::from_str(&disposition) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    // Previews must not run scripts with the UI's cookie.
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"));
+    // Previews must not run scripts with the UI's cookie (an SVG or HTML
+    // file opened inline would). Not for PDFs: browsers refuse to show them
+    // in a sandbox, and their viewers run apart from the page.
+    if mime != "application/pdf" {
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"));
+    }
     Ok(resp)
 }
 
@@ -259,7 +271,16 @@ fn percent_encode(s: &str) -> String {
 fn content_type(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "txt" | "md" | "log" | "csv" | "json" | "toml" | "yaml" | "yml" | "rs" | "py" | "js" | "ts" => "text/plain; charset=utf-8",
+        "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "json" | "toml" | "yaml" | "yml" | "ini" | "rs" | "py" | "js" | "ts"
+        | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "sh" | "ps1" | "bat" | "sql" | "css" | "xml" | "lua" | "tex" => {
+            "text/plain; charset=utf-8"
+        }
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mov" => "video/quicktime",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "aac" => "audio/aac",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
