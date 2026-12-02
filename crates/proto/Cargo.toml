@@ -1,0 +1,9 @@
+[package]
+name = "tide-proto"
+description = "Wire types and path rules shared by the tide server and clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true

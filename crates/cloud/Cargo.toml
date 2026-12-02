@@ -1,0 +1,22 @@
+[package]
+name = "tide-cloud"
+description = "tide files on demand for Windows (Cloud Files API placeholders)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tide-proto.workspace = true
+tide-sync.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+cloud-filter = "0.1"
+winreg = "0.55"
+windows = { version = "0.62", features = ["Win32_UI_Shell"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tide-server.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tempfile = "3"
+tracing-subscriber.workspace = true

@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tide</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M6 19c3-4 6-4 10 0s7 4 10 0v5H6z' fill='white'/%3E%3Cpath d='M6 13c3-4 6-4 10 0s7 4 10 0' stroke='white' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f7f8fa; --panel: #fff; --text: #1d2433; --muted: #6b7385; --line: #e6e8ee;
+  --accent: #2563eb; --accent-soft: #e8efff; --danger: #dc2626; --ok: #16a34a; --hover: #f2f4f8;
+  --shadow: 0 1px 2px rgba(16,24,40,.06), 0 4px 16px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #8b93a5; --line: #262c38;
+    --accent: #5b8cff; --accent-soft: #1d2a47; --danger: #f87171; --ok: #4ade80; --hover: #1e2330;
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.3);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 6px 12px; }
+button:hover { background: var(--hover); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { filter: brightness(1.08); }
+button.link { border: none; background: none; padding: 2px 6px; color: var(--muted); }
+button.link:hover { color: var(--accent); background: none; }
+button.danger:hover { color: var(--danger); }
+.hidden { display: none !important; }
+
+/* login */
+#login { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+#login form { width: min(360px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; box-shadow: var(--shadow); }
+#login h1 { margin: 0 0 4px; font-size: 22px; display: flex; gap: 10px; align-items: center; }
+#login p { margin: 0 0 20px; color: var(--muted); }
+#login input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); margin-bottom: 12px; }
+#login button { width: 100%; padding: 10px; }
+#login .err { color: var(--danger); min-height: 1.5em; margin: 0 0 8px; }
+
+/* app */
+header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+.bar { max-width: 1100px; margin: 0 auto; padding: 10px 16px; display: flex; align-items: center; gap: 12px; }
+.brand { font-weight: 650; font-size: 16px; display: flex; gap: 8px; align-items: center; }
+.tabs { display: flex; gap: 4px; margin-left: 12px; }
+.tabs button { border: none; background: none; color: var(--muted); }
+.tabs button.on { color: var(--accent); background: var(--accent-soft); }
+.spacer { flex: 1; }
+.usage { color: var(--muted); font-size: 13px; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+.tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 15px; flex: 1; min-width: 200px; }
+.crumbs a { color: var(--text); text-decoration: none; padding: 2px 6px; border-radius: 6px; }
+.crumbs a:hover { background: var(--hover); }
+.crumbs span { color: var(--muted); }
+.filter { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); width: 180px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; position: relative; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 550; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .03em; background: var(--panel); }
+tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--hover); }
+td.name { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+td.name a { color: var(--text); text-decoration: none; display: inline-flex; gap: 10px; align-items: center; max-width: 100%; }
+td.name a span { overflow: hidden; text-overflow: ellipsis; }
+td.name a:hover span { color: var(--accent); }
+td.num, th.num { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+td.acts { text-align: right; opacity: .25; }
+tr:hover td.acts { opacity: 1; }
+.ico { width: 20px; height: 20px; flex: none; }
+.empty { padding: 48px 16px; text-align: center; color: var(--muted); }
+.drop { position: absolute; inset: 0; background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 2px dashed var(--accent); border-radius: 12px; display: grid; place-items: center; font-size: 16px; color: var(--accent); pointer-events: none; }
+
+/* uploads */
+#queue { position: fixed; right: 16px; bottom: 16px; width: min(380px, calc(100vw - 32px)); z-index: 20; }
+#queue .card { max-height: 50vh; display: flex; flex-direction: column; }
+#queue .head { display: flex; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); font-weight: 550; gap: 8px; }
+#queue .list { overflow: auto; }
+.job { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.job:last-child { border-bottom: none; }
+.job .n { display: flex; gap: 8px; }
+.job .n span:first-child { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job .st { color: var(--muted); }
+.job.err .st { color: var(--danger); }
+.job.done .st { color: var(--ok); }
+.prog { height: 3px; background: var(--line); border-radius: 2px; margin-top: 5px; overflow: hidden; }
+.prog i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+
+/* dialog */
+dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--text); padding: 0; width: min(560px, calc(100vw - 32px)); box-shadow: var(--shadow); }
+dialog::backdrop { background: rgba(0,0,0,.35); }
+dialog .head { padding: 14px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+dialog .head b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog .body { max-height: 60vh; overflow: auto; }
+.toast { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); background: var(--text); color: var(--panel); padding: 8px 16px; border-radius: 8px; z-index: 30; box-shadow: var(--shadow); }
+@media (max-width: 640px) {
+  .hide-sm { display: none; }
+  .tabs { margin-left: 0; }
+  .usage { display: none; }
+  .filter { width: 100%; order: 3; }
+}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-folder" viewBox="0 0 24 24"><path fill="#f5b83d" d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.2h7A2.5 2.5 0 0 1 21 8.7v8.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M6.5 3h7l5 5v11.5A1.5 1.5 0 0 1 17 21H6.5A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z M13.5 3v5h5"/></symbol>
+  <symbol id="i-logo" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2563eb"/><path d="M6 19c3-4 6-4 10 0s7 4 10 0v5H6z" fill="#fff"/><path d="M6 13c3-4 6-4 10 0s7 4 10 0" stroke="#fff" stroke-width="2.5" fill="none"/></symbol>
+</svg>
+
+<section id="login" class="hidden">
+  <form id="loginForm">
+    <h1><svg class="ico" style="width:28px;height:28px"><use href="#i-logo"/></svg>Tide</h1>
+    <p>输入服务端的访问令牌登录</p>
+    <input id="token" type="password" placeholder="访问令牌" autocomplete="current-password" autofocus>
+    <div class="err" id="loginErr"></div>
+    <button class="primary" type="submit">登录</button>
+  </form>
+</section>
+
+<div id="app" class="hidden">
+  <header><div class="bar">
+    <div class="brand"><svg class="ico" style="width:24px;height:24px"><use href="#i-logo"/></svg>Tide</div>
+    <nav class="tabs">
+      <button id="tabFiles" class="on">文件</button>
+      <button id="tabTrash">回收站</button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="usage" id="usage"></div>
+    <button class="link" id="logout">退出</button>
+  </div></header>
+
+  <main>
+    <section id="filesView">
+      <div class="tools">
+        <nav class="crumbs" id="crumbs"></nav>
+        <input class="filter" id="filter" placeholder="筛选当前文件夹">
+        <button id="upFiles" class="primary">上传文件</button>
+        <button id="upFolder">上传文件夹</button>
+        <input type="file" id="pickFiles" multiple hidden>
+        <input type="file" id="pickFolder" webkitdirectory hidden>
+      </div>
+      <div class="card" id="dropZone">
+        <table>
+          <thead><tr><th>名称</th><th class="num hide-sm">大小</th><th class="num hide-sm">修改时间</th><th></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty hidden" id="empty">这个文件夹是空的。把文件或文件夹拖到这里上传。</div>
+        <div class="drop hidden" id="dropHint">松开以上传到当前文件夹</div>
+      </div>
+    </section>
+
+    <section id="trashView" class="hidden">
+      <div class="tools"><div class="crumbs">回收站 <span style="margin-left:8px">删除的文件保留 30 天</span></div></div>
+      <div class="card">
+        <table>
+          <thead><tr><th>文件</th><th class="num hide-sm">大小</th><th class="num hide-sm">删除时间</th><th></th></tr></thead>
+          <tbody id="trashRows"></tbody>
+        </table>
+        <div class="empty hidden" id="trashEmpty">回收站是空的。</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="queue" class="hidden"><div class="card">
+  <div class="head"><span id="qTitle" style="flex:1">上传</span><button class="link" id="qClose">关闭</button></div>
+  <div class="list" id="qList"></div>
+</div></div>
+
+<dialog id="hist">
+  <div class="head"><b id="histTitle"></b><button class="link" id="histClose">关闭</button></div>
+  <div class="body"><table><thead><tr><th>版本</th><th class="num">大小</th><th class="num">修改时间</th><th></th></tr></thead><tbody id="histRows"></tbody></table></div>
+</dialog>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const size = (n) => {
+  if (n < 1024) return n + " B";
+  const u = ["KB", "MB", "GB", "TB"]; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return n.toFixed(n < 10 ? 1 : 0) + " " + u[i];
+};
+const when = (ms) => {
+  const d = new Date(ms), now = new Date();
+  const p = (x) => String(x).padStart(2, "0");
+  const t = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return "今天 " + t;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${t}`;
+};
+const toast = (msg) => {
+  const el = document.createElement("div");
+  el.className = "toast"; el.textContent = msg; document.body.append(el);
+  setTimeout(() => el.remove(), 2600);
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { credentials: "same-origin", ...opts,
+    headers: opts.body && typeof opts.body === "string" ? { "Content-Type": "application/json", ...(opts.headers || {}) } : opts.headers });
+  if (res.status === 401) { showLogin(); throw new Error("需要登录"); }
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error || msg; } catch {}
+    throw new Error(msg);
+  }
+  return res.status === 204 ? null : res.json();
+}
+const fileUrl = (path, extra = "") => "/api/file?path=" + encodeURIComponent(path) + extra;
+
+// ---- login ----
+function showLogin() {
+  $("app").classList.add("hidden"); $("login").classList.remove("hidden"); $("token").focus();
+}
+$("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("loginErr").textContent = "";
+  const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: $("token").value }) });
+  if (!res.ok) { $("loginErr").textContent = "令牌不对"; return; }
+  $("token").value = "";
+  start();
+};
+$("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); showLogin(); };
+
+// ---- browsing ----
+let dir = "";
+let listing = { folders: [], files: [] };
+const dirFromHash = () => decodeURIComponent(location.hash.replace(/^#\/?/, ""));
+
+function crumbs() {
+  const parts = dir ? dir.split("/") : [];
+  let html = `<a href="#/">全部文件</a>`;
+  parts.forEach((p, i) => {
+    html += `<span>/</span><a href="#/${encodeURIComponent(parts.slice(0, i + 1).join("/"))}">${esc(p)}</a>`;
+  });
+  $("crumbs").innerHTML = html;
+}
+
+async function load() {
+  dir = dirFromHash();
+  crumbs();
+  try { listing = await api("/api/list?dir=" + encodeURIComponent(dir)); render(); }
+  catch (e) { toast(e.message); }
+  stats();
+}
+
+function render() {
+  const q = $("filter").value.trim().toLowerCase();
+  const match = (n) => !q || n.toLowerCase().includes(q);
+  const sub = (name) => (dir ? dir + "/" : "") + name;
+  let html = "";
+  for (const f of listing.folders.filter((f) => match(f.name))) {
+    html += `<tr><td class="name"><a href="#/${encodeURIComponent(sub(f.name))}"><svg class="ico"><use href="#i-folder"/></svg><span>${esc(f.name)}</span></a></td>
+      <td class="num hide-sm">${f.files} 个文件 · ${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
+      <td class="acts"><button class="link danger" data-rmdir="${esc(sub(f.name))}">删除</button></td></tr>`;
+  }
+  for (const f of listing.files.filter((f) => match(f.name))) {
+    html += `<tr><td class="name"><a href="${fileUrl(f.path)}" download><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
+      <td class="num hide-sm">${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
+      <td class="acts"><button class="link" data-open="${esc(f.path)}">打开</button><button class="link" data-hist="${esc(f.path)}">历史</button><button class="link danger" data-rm="${esc(f.path)}">删除</button></td></tr>`;
+  }
+  $("rows").innerHTML = html;
+  $("empty").classList.toggle("hidden", html !== "");
+}
+
+$("rows").onclick = async (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.open) window.open(fileUrl(b.dataset.open, "&inline=1"), "_blank", "noopener");
+  if (b.dataset.hist) showHistory(b.dataset.hist);
+  if (b.dataset.rm && confirm(`删除「${b.dataset.rm}」？\n可以在回收站里恢复。`)) {
+    await api("/api/remove", { method: "POST", body: JSON.stringify({ path: b.dataset.rm }) }).catch((e) => toast(e.message));
+    load();
+  }
+  if (b.dataset.rmdir) {
+    const f = listing.folders.find((f) => (dir ? dir + "/" : "") + f.name === b.dataset.rmdir);
+    if (!confirm(`删除文件夹「${b.dataset.rmdir}」里的 ${f ? f.files : ""} 个文件？\n可以在回收站里恢复。`)) return;
+    const r = await api("/api/remove", { method: "POST", body: JSON.stringify({ path: b.dataset.rmdir, dir: true }) }).catch((e) => toast(e.message));
+    if (r) toast(`已删除 ${r.removed} 个文件`);
+    load();
+  }
+};
+$("filter").oninput = render;
+window.onhashchange = () => { $("filter").value = ""; load(); };
+
+async function stats() {
+  try {
+    const s = await api("/api/stats");
+    $("usage").textContent = `${s.files} 个文件 · ${size(s.bytes)}（实际占用 ${size(s.stored)}）`;
+  } catch {}
+}
+
+// ---- history ----
+async function showHistory(path) {
+  $("histTitle").textContent = path;
+  $("histRows").innerHTML = `<tr><td colspan="4" class="empty">加载中…</td></tr>`;
+  $("hist").showModal();
+  try {
+    const vs = await api("/api/history?path=" + encodeURIComponent(path));
+    $("histRows").innerHTML = vs.map((v, i) => `<tr>
+      <td>${v.replaced_at === null ? "<b>当前</b>" : "v" + v.version}</td>
+      <td class="num">${size(v.size)}</td><td class="num">${when(v.mtime)}</td>
+      <td class="acts" style="opacity:1"><a class="link" href="${fileUrl(path, "&version=" + v.version)}" download style="color:var(--accent);text-decoration:none;margin-right:6px">下载</a>
+      ${v.replaced_at === null ? "" : `<button class="link" data-restore="${v.version}">恢复</button>`}</td></tr>`).join("")
+      || `<tr><td colspan="4" class="empty">没有历史版本</td></tr>`;
+    $("histRows").onclick = async (e) => {
+      const b = e.target.closest("button[data-restore]"); if (!b) return;
+      await api("/api/restore", { method: "POST", body: JSON.stringify({ path, version: +b.dataset.restore }) })
+        .then(() => toast("已恢复")).catch((e) => toast(e.message));
+      $("hist").close(); load();
+    };
+  } catch (e) { toast(e.message); $("hist").close(); }
+}
+$("histClose").onclick = () => $("hist").close();
+
+// ---- trash ----
+async function loadTrash() {
+  try {
+    const items = await api("/api/trash");
+    $("trashRows").innerHTML = items.map((t) => `<tr>
+      <td class="name"><span style="display:inline-flex;gap:10px;align-items:center"><svg class="ico"><use href="#i-file"/></svg>${esc(t.path)}</span></td>
+      <td class="num hide-sm">${size(t.size)}</td><td class="num hide-sm">${when(t.deleted_at)}</td>
+      <td class="acts" style="opacity:1"><button class="link" data-path="${esc(t.path)}" data-v="${t.version}">恢复</button></td></tr>`).join("");
+    $("trashEmpty").classList.toggle("hidden", items.length > 0);
+  } catch (e) { toast(e.message); }
+}
+$("trashRows").onclick = async (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  await api("/api/restore", { method: "POST", body: JSON.stringify({ path: b.dataset.path, version: +b.dataset.v }) })
+    .then(() => toast("已恢复：" + b.dataset.path)).catch((e) => toast(e.message));
+  loadTrash(); stats();
+};
+function tab(name) {
+  $("tabFiles").classList.toggle("on", name === "files");
+  $("tabTrash").classList.toggle("on", name === "trash");
+  $("filesView").classList.toggle("hidden", name !== "files");
+  $("trashView").classList.toggle("hidden", name !== "trash");
+  name === "trash" ? loadTrash() : load();
+}
+$("tabFiles").onclick = () => tab("files");
+$("tabTrash").onclick = () => tab("trash");
+
+// ---- uploads ----
+const queue = [];
+let active = 0;
+const PARALLEL = 3;
+
+function enqueue(items) { // [{file, path}]
+  if (!items.length) return;
+  $("queue").classList.remove("hidden");
+  for (const it of items) {
+    const el = document.createElement("div");
+    el.className = "job";
+    el.innerHTML = `<div class="n"><span title="${esc(it.path)}">${esc(it.path)}</span><span class="st">等待</span></div><div class="prog"><i></i></div>`;
+    $("qList").append(el);
+    queue.push({ ...it, el });
+  }
+  pump();
+}
+
+function pump() {
+  while (active < PARALLEL && queue.length) send(queue.shift());
+  const left = queue.length + active;
+  $("qTitle").textContent = left ? `正在上传，剩余 ${left} 个` : "上传完成";
+}
+
+function send(job) {
+  active++;
+  const st = job.el.querySelector(".st"), bar = job.el.querySelector("i");
+  const xhr = new XMLHttpRequest();
+  xhr.open("PUT", `/api/upload?path=${encodeURIComponent(job.path)}&mtime=${job.file.lastModified || Date.now()}`);
+  xhr.upload.onprogress = (e) => {
+    if (!e.lengthComputable) return;
+    const p = e.loaded / e.total;
+    bar.style.width = (p * 100).toFixed(1) + "%";
+    st.textContent = p < 1 ? Math.floor(p * 100) + "%" : "处理中";
+  };
+  const finish = (ok, msg) => {
+    job.el.classList.add(ok ? "done" : "err");
+    st.textContent = msg; bar.style.width = "100%";
+    active--; pump();
+    if (!active && !queue.length) load();
+  };
+  xhr.onload = () => {
+    if (xhr.status === 401) { showLogin(); return finish(false, "未登录"); }
+    if (xhr.status >= 200 && xhr.status < 300) return finish(true, "完成");
+    let msg = "失败"; try { msg = JSON.parse(xhr.responseText).error; } catch {}
+    finish(false, msg);
+  };
+  xhr.onerror = () => finish(false, "网络错误");
+  xhr.send(job.file);
+}
+
+$("qClose").onclick = () => {
+  if (active || queue.length) return toast("还有文件在上传");
+  $("queue").classList.add("hidden"); $("qList").innerHTML = "";
+};
+const target = (rel) => (dir ? dir + "/" : "") + rel;
+$("upFiles").onclick = () => $("pickFiles").click();
+$("upFolder").onclick = () => $("pickFolder").click();
+$("pickFiles").onchange = (e) => { enqueue([...e.target.files].map((f) => ({ file: f, path: target(f.name) }))); e.target.value = ""; };
+$("pickFolder").onchange = (e) => { enqueue([...e.target.files].map((f) => ({ file: f, path: target(f.webkitRelativePath) }))); e.target.value = ""; };
+
+// Drag and drop, folders included.
+const zone = $("dropZone");
+let depth = 0;
+zone.addEventListener("dragenter", (e) => { e.preventDefault(); depth++; $("dropHint").classList.remove("hidden"); });
+zone.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; $("dropHint").classList.add("hidden"); } });
+zone.addEventListener("dragover", (e) => e.preventDefault());
+zone.addEventListener("drop", async (e) => {
+  e.preventDefault(); depth = 0; $("dropHint").classList.add("hidden");
+  const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  const out = [];
+  const walk = async (entry, prefix) => {
+    if (entry.isFile) {
+      const file = await new Promise((ok, no) => entry.file(ok, no));
+      out.push({ file, path: target(prefix + file.name) });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child, prefix + entry.name + "/");
+      }
+    }
+  };
+  for (const en of entries) await walk(en, "");
+  enqueue(out);
+});
+window.addEventListener("beforeunload", (e) => { if (active || queue.length) { e.preventDefault(); e.returnValue = ""; } });
+
+// ---- start ----
+async function start() {
+  try { await api("/api/stats"); } catch { return; }
+  $("login").classList.add("hidden"); $("app").classList.remove("hidden");
+  load();
+}
+start();
+</script>
+</body>
+</html>

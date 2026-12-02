@@ -1,0 +1,29 @@
+[package]
+name = "tide-sync"
+description = "tide client sync engine: scan, chunk, reconcile, transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tide-proto.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+ureq = { version = "3", features = ["json"] }
+fastcdc = "3"
+walkdir = "2"
+filetime = "0.2"
+trash = "5"
+notify = "8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+tide-server.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tempfile = "3"
+filetime = "0.2"

@@ -1,0 +1,20 @@
+[Unit]
+Description=tide sync server
+After=network.target
+
+[Service]
+User=tide
+Group=tide
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/tide-server --data /srv/tide --token-file /etc/tide/token serve --listen 127.0.0.1:18130
+Restart=on-failure
+MemoryMax=150M
+CPUQuota=80%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/tide
+
+[Install]
+WantedBy=multi-user.target
