@@ -26,6 +26,9 @@ use crate::state::{Base, StateDb};
 /// Files modified more recently than this are left for a later pass: they
 /// are probably still being written.
 const SETTLE_MS: i64 = 2000;
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`: a placeholder whose content is
+/// still on the server.
+const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 
 /// A folder found empty after this many files were synced is not taken as
 /// "delete them all".
@@ -350,10 +353,30 @@ impl Engine {
         let now = now_ms();
         for file in &scan.files {
             let key = path_key(&file.path);
-            if self.map.excludes_local(&file.path) || !seen.insert(key.clone()) {
-                continue; // Another folder on this computer syncs it.
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if self.map.excludes_local(&file.path) {
+                // Another folder on this computer syncs it now. Its record
+                // stays while the file does: a placeholder is opened from
+                // it, and the file is in sync again if this folder gets it
+                // back.
+                continue;
             }
             let base = bases.get(&key);
+            if base.is_none() && self.on_demand.is_some() && file.attributes & RECALL_ON_DATA_ACCESS != 0 {
+                // A placeholder whose record is gone (left by an older
+                // version) can never be opened, and holds no content: drop
+                // it; the server's file is placed again on the next pull.
+                if let Err(e) = std::fs::remove_file(local::abs(&self.root, &file.path)) {
+                    tracing::warn!("removing the stale placeholder {}: {e}", file.path);
+                }
+                // Read the feed again from the start so the server's version
+                // comes back (versions already here are skipped quickly).
+                self.state.set_cursor(0)?;
+                self.stats.dirty = true;
+                continue;
+            }
             if base.is_some_and(|b| b.size == file.size && b.lmtime == file.mtime && b.path == file.path) {
                 continue;
             }

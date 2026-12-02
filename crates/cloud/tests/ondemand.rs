@@ -13,7 +13,7 @@ use cloud_filter::placeholder::{PinOptions, PinState, Placeholder};
 use tide_cloud::{CloudFolder, SyncRoot, attributes, is_dehydrated};
 use tide_sync::api::Api;
 use tide_sync::state::StateDb;
-use tide_sync::{Engine, Event, PassStats};
+use tide_sync::{Engine, Event, Mapping, PassStats};
 
 const TOKEN: &str = "test-token-0123456789";
 
@@ -81,7 +81,10 @@ impl Rig {
         fs::create_dir_all(plain_dir.path().join("f")).unwrap();
         let plain = engine(&server, &plain_dir.path().join("f"), &plain_dir.path().join("s.db"), "plain");
 
-        let name = format!("test-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+        // Unique per test: tests run in parallel, each with its own sync root.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("test-{}-{n}", std::process::id());
         let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&name);
         fs::create_dir_all(&folder).unwrap();
         let root = SyncRoot::new(&name).unwrap();
@@ -248,6 +251,51 @@ fn files_on_demand() {
 
 /// Folders another provider manages (OneDrive here, when signed in) are
 /// recognised, so they sync in full instead of nesting sync roots.
+/// A directory another folder synced for a while (excluded here), then given
+/// back: its placeholders open throughout and nothing fails afterwards. A
+/// placeholder whose record was lost (as older versions left them) is
+/// replaced instead of failing on every pass.
+#[test]
+fn excluded_directories_keep_their_placeholders() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let mut rig = Rig::new();
+    write(&rig.plain_path("Notes/a.md"), b"alpha");
+    write(&rig.plain_path("Notes/b.md"), b"bravo");
+    write(&rig.plain_path("top.txt"), b"top");
+    rig.sync_plain();
+    rig.sync_cloud();
+    assert!(dehydrated(&rig.cloud_path("Notes/a.md")));
+
+    // Another local folder takes /Notes over.
+    rig.cloud.as_mut().unwrap().set_mapping(Mapping::new("", ["Notes".to_string()]));
+    assert_eq!(rig.sync_cloud().errors, 0);
+    assert_eq!(fs::read(rig.cloud_path("Notes/b.md")).unwrap(), b"bravo");
+    assert!(dehydrated(&rig.cloud_path("Notes/a.md")));
+
+    // And gives it back.
+    rig.cloud.as_mut().unwrap().set_mapping(Mapping::new("", Vec::<String>::new()));
+    for _ in 0..2 {
+        assert_eq!(rig.sync_cloud().errors, 0);
+    }
+    assert_eq!(fs::read(rig.cloud_path("Notes/a.md")).unwrap(), b"alpha");
+
+    // A placeholder without a record.
+    write(&rig.plain_path("Notes/c.md"), b"charlie");
+    rig.sync_plain();
+    rig.sync_cloud();
+    let c = rig.cloud_path("Notes/c.md");
+    assert!(dehydrated(&c));
+    StateDb::open(&rig._state.path().join("s.db"))
+        .unwrap()
+        .remove(&tide_proto::path_key("Notes/c.md"))
+        .unwrap();
+    for _ in 0..3 {
+        rig.sync_cloud();
+    }
+    assert_eq!(fs::read(&c).unwrap(), b"charlie");
+    assert_eq!(rig.sync_cloud().errors, 0);
+}
+
 #[test]
 fn onedrive_folders_are_recognised() {
     let Some(onedrive) = std::env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) else {

@@ -6,6 +6,7 @@
 
 Unicode true
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
   !error "pass /DVERSION=x.y.z"
@@ -52,14 +53,33 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "stonejing"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; A running Tide holds its exe open; it starts again from the finish page.
+; Ending it takes a moment (it lets go of its sync roots), so wait until
+; the old exe can really be deleted: written over while still held, it
+; would silently stay the old version.
 !macro StopTide
   nsExec::Exec 'taskkill /im ${EXE} /f'
   Pop $0
-  Sleep 800
+!macroend
+!macro RemoveExe
+  StrCpy $1 0
+  ${Do}
+    ClearErrors
+    Delete "$INSTDIR\${EXE}"
+    ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+      ${Break}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    ${If} $1 > 40
+      MessageBox MB_ICONSTOP "Tide 还在运行，无法替换 $INSTDIR\${EXE}。请从托盘退出 Tide 后再试。" /SD IDOK
+      Abort
+    ${EndIf}
+    Sleep 250
+  ${Loop}
 !macroend
 
 Section "Tide"
   !insertmacro StopTide
+  !insertmacro RemoveExe
   SetOutPath "$INSTDIR"
   File "/oname=${EXE}" "${SOURCE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -87,7 +107,7 @@ Section "Uninstall"
   ExecWait '"$INSTDIR\${EXE}" --uninstall'
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
 
-  Delete "$INSTDIR\${EXE}"
+  !insertmacro RemoveExe
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Tide.lnk"
