@@ -185,6 +185,34 @@ impl Api {
     }
 }
 
+/// A directory on the server (from the web UI's listing).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ServerDir {
+    pub name: String,
+    /// Files in it, all levels down.
+    pub files: u64,
+    pub size: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct Listing {
+    folders: Vec<ServerDir>,
+}
+
+impl Api {
+    /// The directories directly inside `dir` ("" for the top).
+    pub fn folders(&self, dir: &str) -> anyhow::Result<Vec<ServerDir>> {
+        let resp = self.checked(
+            self.agent
+                .get(self.url("/api/list"))
+                .header("Authorization", &self.auth)
+                .query("dir", dir)
+                .call(),
+        )?;
+        Ok(Self::json::<Listing>(resp)?.folders)
+    }
+}
+
 /// Is this error (anywhere in its chain) a failure to reach the server?
 pub fn is_offline(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.downcast_ref::<Offline>().is_some())

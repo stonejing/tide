@@ -130,3 +130,42 @@ pub fn remote_for(local: &str, taken: &[Folder]) -> String {
     }
     (2..).map(|n| format!("{base} {n}")).find(|n| !used(n)).unwrap()
 }
+
+/// A server directory as typed: `/文档/工作/` → `文档/工作`, "" for the whole server.
+pub fn clean_remote(s: &str) -> Result<String, String> {
+    let r = s.trim().replace('\\', "/");
+    let r = r.trim_matches('/').to_string();
+    if r.is_empty() || tide_proto::valid_path(&r) {
+        Ok(r)
+    } else {
+        Err(format!("服务器上的目录名不能用：{r}"))
+    }
+}
+
+/// Checks a local folder's path, creating the folder if it is not there yet.
+pub fn ensure_local(local: &str) -> Result<(), String> {
+    let p = Path::new(local);
+    if local.trim().is_empty() {
+        return Err("请选择下载到本机的位置".into());
+    }
+    if !p.is_absolute() {
+        return Err(format!("本机位置要写完整路径，比如 D:\\Tide（现在是 {local}）"));
+    }
+    if !p.is_dir() {
+        std::fs::create_dir_all(p).map_err(|e| format!("创建 {local} 失败：{e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remotes_are_cleaned() {
+        assert_eq!(clean_remote(" /文档/工作/ ").unwrap(), "文档/工作");
+        assert_eq!(clean_remote(r"文档\工作").unwrap(), "文档/工作");
+        assert_eq!(clean_remote("/").unwrap(), "");
+        assert!(clean_remote("a/CON").is_err());
+    }
+}

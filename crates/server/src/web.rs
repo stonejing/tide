@@ -460,7 +460,7 @@ async fn restore(State(s): State<Arc<Server>>, headers: HeaderMap, Json(req): Js
                     row_entry,
                 )
                 .optional()?
-                .ok_or_else(|| ApiError::BadRequest("no such version (older than 30 days?)".into()))?;
+                .ok_or_else(|| ApiError::BadRequest("no such version (only the last 10 are kept)".into()))?;
             let commit = CommitReq {
                 path: old.path,
                 base_version: None,

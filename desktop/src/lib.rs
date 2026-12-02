@@ -17,7 +17,7 @@ use nsh_core::element::desktop::{
 use nsh_core::element::input;
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
-use tide_sync::api::Api;
+use tide_sync::api::{Api, ServerDir};
 use tide_sync::runner::{default_state_path, device_name};
 use tide_proto::path_key;
 use tide_sync::runner::Snapshot;
@@ -331,7 +331,11 @@ pub fn App() -> impl IntoElement {
     let token = signal(saved.token.clone());
     // The setup screen's folder; once set up, `folders` lists them all.
     let folder = signal(saved.folders.first().map(|f| f.local.clone()).unwrap_or_default());
+    // With `folder`: the server directory, at setup and when adding a folder.
+    let remote = signal(saved.folders.first().map(|f| f.remote.clone()).unwrap_or_default());
     let folders = signal(saved.folders.clone());
+    // Settings: the add-a-folder panel is open.
+    let adding = signal(false);
     let form_error = signal(String::new());
     let busy = signal(false);
     let on_demand = signal(saved.on_demand);
@@ -408,14 +412,6 @@ pub fn App() -> impl IntoElement {
                 MenuItem::new("打开 Tide").on_select(move || open.set(true)),
                 MenuItem::new("立即同步").on_select(|| with_sync(|h| h.sync_now())),
                 MenuItem::new("暂停 / 继续").on_select(toggle_pause),
-                MenuItem::new("打开同步文件夹").on_select(move || {
-                    let f = folders.get_untracked().first().map(|f| f.local.clone()).unwrap_or_default();
-                    if !f.is_empty() {
-                        spawn(async move {
-                            let _ = open_path(f).await;
-                        });
-                    }
-                }),
                 MenuItem::separator(),
                 MenuItem::new("退出").on_select(|| {
                     stop_sync();
@@ -437,7 +433,14 @@ pub fn App() -> impl IntoElement {
             server: server.get_untracked().trim().trim_end_matches('/').to_string(),
             token: token.get_untracked().trim().to_string(),
             folders: if first {
-                vec![config::Folder { local: folder.get_untracked().trim().to_string(), remote: String::new() }]
+                let r = match config::clean_remote(&remote.get_untracked()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        form_error.set(e);
+                        return;
+                    }
+                };
+                vec![config::Folder { local: folder.get_untracked().trim().to_string(), remote: r }]
             } else {
                 folders.get_untracked()
             },
@@ -452,6 +455,10 @@ pub fn App() -> impl IntoElement {
         }
         if cfg.token.is_empty() {
             form_error.set("请填写访问令牌".into());
+            return;
+        }
+        if first && let Err(e) = config::ensure_local(&cfg.folders[0].local) {
+            form_error.set(e);
             return;
         }
         if let Err(e) = config::check(&cfg.folders) {
@@ -520,39 +527,69 @@ pub fn App() -> impl IntoElement {
             let _ = c.save();
         }
         token.set(String::new());
+        let main = folders.get_untracked().first().cloned().unwrap_or(config::Folder { local: String::new(), remote: String::new() });
+        folder.set(main.local);
+        remote.set(main.remote);
+        adding.set(false);
         form_error.set(String::new());
         page.set(0);
         configured.set(false);
     };
 
+    // The local folder, at setup or when adding one. A folder added in the
+    // settings goes to a server directory of its name unless one was chosen.
     let pick_folder = move || {
         spawn(async move {
-            if let Ok(Some(paths)) = pick_paths(OpenDialog::folders().title("选择要同步的文件夹")).await {
-                if let Some(p) = paths.first() {
-                    folder.set(p.display().to_string());
+            if let Ok(Some(paths)) = pick_paths(OpenDialog::folders().title("选择本机的文件夹")).await
+                && let Some(p) = paths.first()
+            {
+                let local = p.display().to_string();
+                if adding.get_untracked() && remote.get_untracked().trim().is_empty() {
+                    remote.set(config::remote_for(&local, &folders.get_untracked()));
                 }
+                folder.set(local);
             }
         });
     };
 
-    // Settings: another local folder, synced with a server directory of its name.
+    // Settings: opens the add-a-folder panel.
     let add_folder = move || {
-        spawn(async move {
-            if let Ok(Some(paths)) = pick_paths(OpenDialog::folders().title("添加要同步的文件夹")).await
-                && let Some(p) = paths.first()
-            {
-                let local = p.display().to_string();
-                let mut list = folders.get_untracked();
-                if let Some(f) = list.iter().find(|f| config::nested(&f.local, &local)) {
-                    form_error.set(format!("{local} 和已在同步的 {} 互相包含", f.local));
-                    return;
-                }
-                let remote = config::remote_for(&local, &list);
-                list.push(config::Folder { local, remote });
-                folders.set(list);
-                form_error.set(String::new());
+        folder.set(String::new());
+        remote.set(String::new());
+        form_error.set(String::new());
+        adding.set(true);
+    };
+    let confirm_add = move || {
+        let r = match config::clean_remote(&remote.get_untracked()) {
+            Ok(r) => r,
+            Err(e) => {
+                form_error.set(e);
+                return;
             }
-        });
+        };
+        let local = folder.get_untracked().trim().to_string();
+        if local.is_empty() {
+            form_error.set("请选择下载到本机的位置".into());
+            return;
+        }
+        let mut list = folders.get_untracked();
+        if let Some(f) = list.iter().find(|f| config::nested(&f.local, &local)) {
+            form_error.set(format!("{local} 和已在同步的 {} 互相包含", f.local));
+            return;
+        }
+        if let Some(f) = list.iter().find(|f| f.remote.to_lowercase() == r.to_lowercase()) {
+            let at = if r.is_empty() { "整个服务器".to_string() } else { format!("/{r}") };
+            form_error.set(format!("服务器上的 {at} 已经同步到 {} 了", f.local));
+            return;
+        }
+        if let Err(e) = config::ensure_local(&local) {
+            form_error.set(e);
+            return;
+        }
+        list.push(config::Folder { local, remote: r });
+        folders.set(list);
+        adding.set(false);
+        form_error.set(String::new());
     };
 
     let mut attrs = WindowAttributes::default();
@@ -580,8 +617,8 @@ pub fn App() -> impl IntoElement {
                 .text_color(move || theme().foreground)
                 .child(
                     when(move || configured.get() && page.get() == 1, move || {
-                        let fields = Fields { server, token, folders, on_demand, to_tray, autostart, error: form_error, busy };
-                        settings_screen(fields, apply, add_folder, toggle_autostart, disconnect, move || {
+                        let fields = Fields { server, token, folders, folder, remote, adding, on_demand, to_tray, autostart, error: form_error, busy };
+                        settings_screen(fields, apply, add_folder, confirm_add, pick_folder, toggle_autostart, disconnect, move || {
                             // Back without saving: show what is in effect.
                             let c = Config::load().unwrap_or_default();
                             server.set(c.server);
@@ -589,6 +626,7 @@ pub fn App() -> impl IntoElement {
                             folders.set(c.folders);
                             on_demand.set(c.on_demand);
                             to_tray.set(c.minimize_to_tray);
+                            adding.set(false);
                             form_error.set(String::new());
                             page.set(0);
                         })
@@ -599,7 +637,7 @@ pub fn App() -> impl IntoElement {
                                 page.set(1)
                             })
                         })
-                        .otherwise(move || setup_screen(server, token, folder, form_error, busy, apply, pick_folder))
+                        .otherwise(move || setup_screen(server, token, folder, remote, form_error, busy, apply, pick_folder))
                     }),
                 )
         })
@@ -650,7 +688,7 @@ fn text_input(value: Signal<String>, placeholder: &'static str, masked: bool) ->
 fn header(subtitle: impl IntoReactive<SharedString>) -> impl IntoElement {
     view()
         .gap_1()
-        .child(text("Tide").text_size(px(26.0)).font_weight(FontWeight::BOLD))
+        .child(text("Tide").text_size(px(20.0)).font_weight(FontWeight::BOLD))
         .child(text(subtitle).text_sm().text_color(move || theme().muted_foreground))
 }
 
@@ -658,6 +696,7 @@ fn setup_screen(
     server: Signal<String>,
     token: Signal<String>,
     folder: Signal<String>,
+    remote: Signal<String>,
     error: Signal<String>,
     busy: Signal<bool>,
     connect: impl Fn() + Copy + 'static,
@@ -666,29 +705,171 @@ fn setup_screen(
     view()
         .flex_1()
         .p_6()
-        .gap_5()
-        .child(header("把一个文件夹和你的 Tide 服务器保持同步"))
-        .child(field("服务器地址", text_input(server, "https://drive.example.com", false)))
-        .child(field("访问令牌", text_input(token, "服务器 /etc/tide/token 里的内容", true)))
+        .gap_4()
+        .child(header("连接你的 Tide 服务器，选一个服务器上的文件夹同步到这台电脑"))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .gap_4()
+                    .child(field("服务器地址", text_input(server, "https://drive.example.com", false)))
+                    .child(field("访问令牌", text_input(token, "服务器 /etc/tide/token 里的内容", true)))
+                    .child(folder_picker(server, token, remote, folder, error, pick_folder))
+                    .child(when(move || !error.get().is_empty(), move || {
+                        text(move || error.get()).text_sm().text_color(move || theme().destructive)
+                    })),
+            ),
+        )
+        .child(button(move || if busy.get() { SharedString::from("正在连接…") } else { SharedString::from("连接并开始同步") }, true, connect))
+}
+
+fn human_size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[i]) }
+}
+
+/// Picks a server directory (typed, or browsed on the server) and the local
+/// folder it syncs with.
+fn folder_picker(
+    server: Signal<String>,
+    token: Signal<String>,
+    remote: Signal<String>,
+    local: Signal<String>,
+    error: Signal<String>,
+    pick_local: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let browsing = signal(false);
+    let dir = signal(String::new());
+    let dirs = signal(Vec::<ServerDir>::new());
+    let loading = signal(false);
+    let load = move |d: String| {
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        let s = server.get_untracked().trim().trim_end_matches('/').to_string();
+        let t = token.get_untracked().trim().to_string();
+        spawn(async move {
+            let got = blocking(move || Api::new(&s, &t).folders(&d).map(|v| (d, v)).map_err(|e| format!("{e:#}")))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            loading.set(false);
+            match got {
+                Ok((d, v)) => {
+                    dir.set(d);
+                    dirs.set(v);
+                    browsing.set(true);
+                    error.set(String::new());
+                }
+                Err(e) => error.set(format!("读不到服务器上的目录：{e}")),
+            }
+        });
+    };
+    let browser = move || {
+        view()
+            .gap_1()
+            .p_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        text(move || {
+                            let d = dir.get();
+                            if d.is_empty() { "/（整个服务器）".to_string() } else { format!("/{d}") }
+                        })
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .flex_1(),
+                    )
+                    .child(when(move || !dir.get().is_empty(), move || {
+                        button("上一级", false, move || {
+                            let d = dir.get_untracked();
+                            load(d.rsplit_once('/').map(|(up, _)| up.to_string()).unwrap_or_default());
+                        })
+                    }))
+                    .child(button("选这个", true, move || {
+                        remote.set(dir.get_untracked());
+                        browsing.set(false);
+                    })),
+            )
+            .child(when(move || dirs.get().is_empty(), || {
+                text("这里没有子文件夹").text_xs().py_1().text_color(move || theme().muted_foreground)
+            }))
+            .child(each(
+                move || dirs.get(),
+                |d: &ServerDir| d.name.clone(),
+                move |r, _| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.7))
+                        .on_press(move || {
+                            let d = dir.get_untracked();
+                            let n = r.get_untracked().name;
+                            load(if d.is_empty() { n } else { format!("{d}/{n}") });
+                        })
+                        .child(text(move || r.get().name).text_sm().truncate().flex_1())
+                        .child(
+                            text(move || {
+                                let d = r.get();
+                                format!("{} 个文件 · {}  ›", d.files, human_size(d.size))
+                            })
+                            .text_xs()
+                            .flex_shrink_0()
+                            .text_color(move || theme().muted_foreground),
+                        )
+                },
+            ))
+            .child(view().flex_row().justify_end().child(button("收起", false, move || browsing.set(false))))
+    };
+    view()
+        .gap_3()
         .child(field(
-            "同步文件夹",
+            "服务器上的文件夹",
             view()
                 .flex_row()
                 .gap_2()
                 .items_center()
-                .child(view().flex_1().child(text_input(folder, "D:\\Tide", false)))
-                .child(button("选择…", false, pick_folder)),
+                .child(view().flex_1().child(text_input(remote, "留空 = 整个服务器", false)))
+                .child(button(
+                    move || if loading.get() { SharedString::from("读取中…") } else { SharedString::from("浏览…") },
+                    false,
+                    move || load(config::clean_remote(&remote.get_untracked()).unwrap_or_default()),
+                )),
+        ))
+        .child(when(move || browsing.get(), browser))
+        .child(field(
+            "下载到本机的位置",
+            view()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(view().flex_1().child(text_input(local, "D:\\Tide", false)))
+                .child(button("选择…", false, pick_local)),
         ))
         .child(
-            when(move || !error.get().is_empty(), move || {
-                text(move || error.get()).text_sm().text_color(move || theme().destructive)
-            }),
+            text("本机文件夹不存在会自动创建；里面已有的文件也会上传到服务器上的这个文件夹。")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
         )
-        .child(view().flex_1())
-        .child(button(move || if busy.get() { SharedString::from("正在连接…") } else { SharedString::from("连接并开始同步") }, true, connect))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn status_screen(
     phase: Signal<String>,
     tone: Signal<u8>,
@@ -708,38 +889,50 @@ fn status_screen(
         3 => theme().destructive,
         _ => theme().muted_foreground,
     });
+    let host = move || {
+        let s = server.get();
+        let s = s.split_once("://").map(|(_, h)| h.to_string()).unwrap_or(s);
+        s.trim_end_matches('/').to_string()
+    };
     view()
         .flex_1()
-        .p_6()
+        .p_5()
         .gap_4()
+        // Top bar: what this is connected to, and the way to the rest.
         .child(
             view()
-                .gap_1()
-                .child(text("Tide").text_size(px(26.0)).font_weight(FontWeight::BOLD))
-                .child(text(move || {
-                    let list = folders.get();
-                    match list.len() {
-                        1 => list[0].local.clone(),
-                        n => format!("{n} 个同步文件夹：{}", list.iter().map(|f| folder_name(&f.local)).collect::<Vec<_>>().join("、")),
-                    }
-                }).text_sm().number_of_lines(2).text_color(move || theme().muted_foreground)),
-        )
-        // Status card.
-        .child(
-            view()
-                .p_4()
+                .flex_row()
+                .items_center()
                 .gap_2()
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(2.0))
+                        .child(text("Tide 同步盘").text_base().font_weight(FontWeight::BOLD))
+                        .child(text(host).text_xs().truncate().text_color(move || theme().muted_foreground)),
+                )
+                .child(button("网页版", false, move || {
+                    let s = server.get_untracked();
+                    spawn(async move {
+                        let _ = open_url(s).await;
+                    });
+                }))
+                .child(button("设置", false, settings)),
+        )
+        // Status.
+        .child(
+            card()
+                .py_4()
+                .gap_2()
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap_2()
                         .child(dot)
-                        .child(text(move || phase.get()).text_lg().font_weight(FontWeight::SEMIBOLD)),
+                        .child(text(move || phase.get()).text_lg().font_weight(FontWeight::SEMIBOLD).flex_1())
+                        .child(button(move || if paused.get() { SharedString::from("继续") } else { SharedString::from("暂停") }, false, toggle_pause))
+                        .child(button("立即同步", true, || with_sync(|h| h.sync_now()))),
                 )
                 .child(when(move || !detail.get().is_empty(), move || {
                     text(move || detail.get()).text_sm().number_of_lines(3).text_color(move || theme().destructive)
@@ -750,28 +943,43 @@ fn status_screen(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        // Actions.
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .child(button("立即同步", true, || with_sync(|h| h.sync_now())))
-                .child(button(move || if paused.get() { SharedString::from("继续") } else { SharedString::from("暂停") }, false, toggle_pause))
-                .child(button("打开文件夹", false, move || {
-                    let f = folders.get_untracked().first().map(|f| f.local.clone()).unwrap_or_default();
-                    spawn(async move {
-                        let _ = open_path(f).await;
-                    });
-                }))
-                .child(button("网页版", false, move || {
-                    let s = server.get_untracked();
-                    spawn(async move {
-                        let _ = open_url(s).await;
-                    });
-                })),
-        )
+        // The folders, each opened from its row.
+        .child(section("同步的文件夹"))
+        .child(card().py_2().gap_1().child(each(
+            move || folders.get(),
+            |fo: &config::Folder| fo.local.to_lowercase(),
+            move |r, _| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(text(move || folder_name(&r.get().local)).text_sm().font_weight(FontWeight::MEDIUM).truncate())
+                            .child(
+                                text(move || {
+                                    let fo = r.get();
+                                    let at = if fo.remote.is_empty() { "整个服务器".to_string() } else { format!("服务器 /{}", fo.remote) };
+                                    format!("{} ⇄ {at}", fo.local)
+                                })
+                                .text_xs()
+                                .truncate()
+                                .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(button("打开", false, move || {
+                        let f = r.get_untracked().local;
+                        spawn(async move {
+                            let _ = open_path(f).await;
+                        });
+                    }))
+            },
+        )))
         // Activity.
-        .child(text("最近活动").text_sm().font_weight(FontWeight::SEMIBOLD).text_color(move || theme().muted_foreground))
+        .child(section("最近活动"))
         .child(
             scroll().flex_1().child(
                 view()
@@ -809,14 +1017,6 @@ fn status_screen(
                     )),
             ),
         )
-        .child(
-            view()
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .child(text(move || server.get()).text_xs().truncate().flex_1().text_color(move || theme().muted_foreground))
-                .child(button("设置", false, settings)),
-        )
 }
 
 /// The settings page's fields.
@@ -825,6 +1025,10 @@ struct Fields {
     server: Signal<String>,
     token: Signal<String>,
     folders: Signal<Vec<config::Folder>>,
+    /// The add-a-folder panel: its local folder and server directory.
+    folder: Signal<String>,
+    remote: Signal<String>,
+    adding: Signal<bool>,
     on_demand: Signal<bool>,
     to_tray: Signal<bool>,
     autostart: Signal<bool>,
@@ -882,6 +1086,8 @@ fn settings_screen(
     f: Fields,
     save: impl Fn() + Copy + 'static,
     add_folder: impl Fn() + Copy + 'static,
+    confirm_add: impl Fn() + Copy + 'static,
+    pick_folder: impl Fn() + Copy + 'static,
     toggle_autostart: impl Fn() + Copy + 'static,
     disconnect: impl Fn() + Copy + 'static,
     back: impl Fn() + Copy + 'static,
@@ -951,9 +1157,28 @@ fn settings_screen(
                                         }))
                                 },
                             ))
-                            .child(view().flex_row().child(button("添加文件夹…", false, add_folder)))
                             .child(
-                                text("每个文件夹同步到服务器上同名的目录；OneDrive 里的文件夹也可以添加（完整同步）。移除后不再同步：已下载的文件留在原处，没下载的占位符会去掉，服务器上的文件不受影响。")
+                                when(move || f.adding.get(), move || {
+                                    view()
+                                        .gap_3()
+                                        .pt_2()
+                                        .border_t_1()
+                                        .border_color(move || theme().border)
+                                        .child(text("添加文件夹").text_sm().font_weight(FontWeight::SEMIBOLD))
+                                        .child(folder_picker(f.server, f.token, f.remote, f.folder, f.error, pick_folder))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .gap_2()
+                                                .justify_end()
+                                                .child(button("取消", false, move || f.adding.set(false)))
+                                                .child(button("添加", true, confirm_add)),
+                                        )
+                                })
+                                .otherwise(move || view().flex_row().child(button("添加文件夹…", false, add_folder))),
+                            )
+                            .child(
+                                text("每个本机文件夹对应服务器上的一个文件夹，改完点下面的“保存”生效；OneDrive 里的文件夹也可以添加（完整同步）。移除后不再同步：已下载的文件留在原处，没下载的占位符会去掉，服务器上的文件不受影响。")
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             ),

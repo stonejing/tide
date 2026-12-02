@@ -28,8 +28,10 @@ use tokio::sync::watch;
 
 mod web;
 
-/// How long replaced versions (and their chunks) are kept.
-pub const HISTORY_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Replaced versions kept per file (the current one not counted).
+pub const HISTORY_VERSIONS: i64 = 10;
+/// How long a deleted file (all its versions) stays in the trash.
+pub const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Unreferenced chunks younger than this survive GC: a client may have
 /// uploaded them and not committed yet.
 pub const CHUNK_GRACE: Duration = Duration::from_secs(24 * 3600);
@@ -120,16 +122,30 @@ impl Server {
         .map_err(|e| ApiError::Internal(e.into()))?
     }
 
-    /// Drops replaced versions past retention and chunks nothing refers to.
+    /// Drops versions past [`HISTORY_VERSIONS`], files in the trash longer
+    /// than [`TRASH_RETENTION`], and chunks nothing refers to any more.
     /// Returns (chunks removed, bytes freed).
     pub fn gc(&self) -> anyhow::Result<(u64, u64)> {
         let now = now_ms();
         let doomed: Vec<(String, u64)> = {
             let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
+            // `archive` trims as it goes; this catches older data.
             tx.execute(
-                "DELETE FROM history WHERE replaced_at < ?1",
-                [now - HISTORY_RETENTION.as_millis() as i64],
+                "DELETE FROM history WHERE rowid IN (
+                     SELECT rowid FROM (
+                         SELECT rowid, row_number() OVER (PARTITION BY path ORDER BY version DESC) AS n
+                         FROM history)
+                     WHERE n > ?1)",
+                [HISTORY_VERSIONS],
+            )?;
+            // Deleted files whose deletion (their last archived version) is old.
+            tx.execute(
+                "DELETE FROM history WHERE path IN (
+                     SELECT f.path FROM files f JOIN history h ON h.path = f.path
+                     WHERE f.deleted = 1
+                     GROUP BY f.path HAVING max(h.replaced_at) < ?1)",
+                [now - TRASH_RETENTION.as_millis() as i64],
             )?;
             let mut live = HashSet::new();
             for table in ["SELECT chunks FROM files WHERE deleted = 0", "SELECT chunks FROM history"] {
@@ -263,6 +279,11 @@ fn archive(conn: &Connection, old: &Entry) -> rusqlite::Result<()> {
             serde_json::to_string(&old.chunks).unwrap_or_default(),
             now_ms()
         ],
+    )?;
+    conn.execute(
+        "DELETE FROM history WHERE path = ?1 AND version NOT IN (
+             SELECT version FROM history WHERE path = ?1 ORDER BY version DESC LIMIT ?2)",
+        params![old.path, HISTORY_VERSIONS],
     )?;
     Ok(())
 }
@@ -593,4 +614,74 @@ async fn delete(
         .await?;
     s.publish(version);
     Ok(Json(CommitResp { version }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(server: &Server, path: &str, n: usize) -> i64 {
+        let req = CommitReq {
+            path: path.into(),
+            base_version: None,
+            size: 0,
+            mtime: n as i64,
+            hash: format!("{n:064x}"),
+            chunks: Vec::new(),
+        };
+        commit_entry(&mut server.db.lock().unwrap(), &req, true).ok().unwrap()
+    }
+
+    fn versions(server: &Server, path: &str) -> Vec<i64> {
+        let conn = server.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT version FROM history WHERE path = ?1 ORDER BY version DESC").unwrap();
+        stmt.query_map([path], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn keeps_the_last_versions_and_empties_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::open(dir.path(), "0123456789abcdef".into()).unwrap();
+
+        let made: Vec<i64> = (1..=15).map(|n| edit(&server, "a.txt", n)).collect();
+        // The current version is in `files`; the ten before it in the history.
+        let kept = versions(&server, "a.txt");
+        assert_eq!(kept, made[4..14].iter().rev().copied().collect::<Vec<_>>());
+
+        // Data from before the limit is trimmed by gc.
+        {
+            let conn = server.db.lock().unwrap();
+            for v in 100..105 {
+                conn.execute(
+                    "INSERT INTO history(path, version, size, mtime, hash, chunks, replaced_at) VALUES ('b.txt', ?1, 0, 0, '', '[]', 0)",
+                    [v],
+                )
+                .unwrap();
+            }
+            for v in 200..215 {
+                conn.execute(
+                    "INSERT INTO history(path, version, size, mtime, hash, chunks, replaced_at) VALUES ('c.txt', ?1, 0, 0, '', '[]', ?2)",
+                    params![v, now_ms()],
+                )
+                .unwrap();
+            }
+        }
+        edit(&server, "c.txt", 1);
+        server.gc().unwrap();
+        assert_eq!(versions(&server, "c.txt").len(), 10);
+        assert_eq!(versions(&server, "a.txt"), kept);
+
+        // A deleted file stays in the trash for a while, then goes.
+        {
+            let conn = server.db.lock().unwrap();
+            let cur = entry_by_key(&conn, &path_key("a.txt")).unwrap().unwrap();
+            tombstone(&conn, &cur).ok().unwrap();
+        }
+        server.gc().unwrap();
+        assert_eq!(versions(&server, "a.txt").len(), 10);
+        server.db.lock().unwrap().execute("UPDATE history SET replaced_at = 0 WHERE path = 'a.txt'", []).unwrap();
+        server.gc().unwrap();
+        assert!(versions(&server, "a.txt").is_empty());
+        assert_eq!(versions(&server, "c.txt").len(), 10);
+    }
 }
