@@ -1037,7 +1037,8 @@ fn status_screen(
                                 text(move || {
                                     let fo = r.get();
                                     let at = if fo.remote.is_empty() { "整个服务器".to_string() } else { format!("服务器 /{}", fo.remote) };
-                                    format!("{} ⇄ {at}", fo.local)
+                                    // The server side first: a long local path is the part cut off.
+                                    format!("{at} ⇄ {}", fo.local)
                                 })
                                 .text_xs()
                                 .truncate()
