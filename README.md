@@ -56,7 +56,7 @@ sudo cp deploy/tide-server.service /etc/systemd/system/ && sudo systemctl enable
 cargo run --release -p tide-cli -- --server https://你的域名 --token-file token.txt --folder D:\Tide
 ```
 
-加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动。
+加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动；`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。
 
 ### 多个同步文件夹
 

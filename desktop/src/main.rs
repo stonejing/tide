@@ -12,6 +12,10 @@ use nsh_platform_windows as platform;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
     env_logger::init();
+    if std::env::args().any(|a| a == "--uninstall") {
+        tide_desktop::uninstall();
+        return std::process::ExitCode::SUCCESS;
+    }
     // One instance per user: two would sync the same folder at once.
     let _instance = match single_instance() {
         Some(lock) => lock,

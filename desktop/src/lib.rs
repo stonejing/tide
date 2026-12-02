@@ -42,6 +42,28 @@ fn folder_name(local: &str) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| local.to_owned())
 }
 
+/// For the uninstaller: unregisters this user's sync roots (Windows removes
+/// their placeholders; downloaded files stay) and the navigation-pane
+/// entries. The settings in %APPDATA%\tide stay for a reinstall.
+pub fn uninstall() {
+    cloud::stop();
+}
+
+/// Shows a folder in File Explorer. (ShellExecute's "open", behind nsh's
+/// `open_path`, did nothing for sync folders.)
+fn open_folder(local: String) {
+    #[cfg(windows)]
+    {
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(&local).spawn() {
+            *PROBLEMS.lock().unwrap() = format!("打不开 {local}：{e}");
+        }
+    }
+    #[cfg(not(windows))]
+    spawn(async move {
+        let _ = open_path(local).await;
+    });
+}
+
 /// Starts syncing every configured folder. Each one syncs with its server
 /// directory, leaving out the directories other folders here sync.
 fn start_sync(cfg: &Config) -> anyhow_like::Result<()> {
@@ -499,6 +521,7 @@ pub fn App() -> impl IntoElement {
                     folders.set(cfg.folders.clone());
                     paused.set(cfg.paused);
                     configured.set(true);
+                    adding.set(false);
                     page.set(0);
                 }
                 Err(e) => form_error.set(e),
@@ -588,8 +611,11 @@ pub fn App() -> impl IntoElement {
         }
         list.push(config::Folder { local, remote: r });
         folders.set(list);
-        adding.set(false);
         form_error.set(String::new());
+        // Takes effect now, with the rest of the page. The panel stays open
+        // until that is done: closing it would end the task `apply` starts
+        // (a task belongs to the part of the view that spawned it).
+        apply();
     };
 
     let mut attrs = WindowAttributes::default();
@@ -838,10 +864,30 @@ fn folder_picker(
             ))
             .child(view().flex_row().justify_end().child(button("收起", false, move || browsing.set(false))))
     };
-    view()
-        .gap_3()
-        .child(field(
-            "服务器上的文件夹",
+    // 0: a local folder goes up to the server; 1: a server folder comes down.
+    let mode = signal(0u8);
+    let tab = move |label: &'static str, i: u8| {
+        view()
+            .flex_1()
+            .py_2()
+            .items_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(move || if mode.get() == i { theme().card } else { theme().secondary })
+            .on_press(move || {
+                mode.set(i);
+                browsing.set(false);
+            })
+            .child(
+                text(label)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || if mode.get() == i { theme().foreground } else { theme().muted_foreground }),
+            )
+    };
+    let remote_field = move |label: &'static str| {
+        field(
+            label,
             view()
                 .flex_row()
                 .gap_2()
@@ -852,21 +898,49 @@ fn folder_picker(
                     false,
                     move || load(config::clean_remote(&remote.get_untracked()).unwrap_or_default()),
                 )),
-        ))
-        .child(when(move || browsing.get(), browser))
-        .child(field(
-            "下载到本机的位置",
+        )
+    };
+    let local_field = move |label: &'static str| {
+        field(
+            label,
             view()
                 .flex_row()
                 .gap_2()
                 .items_center()
-                .child(view().flex_1().child(text_input(local, "D:\\Tide", false)))
+                .child(view().flex_1().child(text_input(local, r"D:\Tide", false)))
                 .child(button("选择…", false, pick_local)),
-        ))
+        )
+    };
+    let hint = move |t: &'static str| text(t).text_xs().text_color(move || theme().muted_foreground);
+    view()
+        .gap_3()
         .child(
-            text("本机文件夹不存在会自动创建；里面已有的文件也会上传到服务器上的这个文件夹。")
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
+            view()
+                .flex_row()
+                .gap_1()
+                .p(px(3.0))
+                .rounded(px(8.0))
+                .bg(move || theme().secondary)
+                .child(tab("同步本机的文件夹", 0))
+                .child(tab("下载服务器上的文件夹", 1)),
+        )
+        .child(
+            when(move || mode.get() == 0, move || {
+                view()
+                    .gap_3()
+                    .child(local_field("本机的文件夹"))
+                    .child(remote_field("放到服务器上的位置"))
+                    .child(when(move || browsing.get(), browser))
+                    .child(hint("这个文件夹里的文件会上传到服务器上的这个位置，之后两边自动同步。服务器位置默认用文件夹的名字。"))
+            })
+            .otherwise(move || {
+                view()
+                    .gap_3()
+                    .child(remote_field("服务器上的文件夹"))
+                    .child(when(move || browsing.get(), browser))
+                    .child(local_field("下载到本机的位置"))
+                    .child(hint("服务器上这个文件夹里的文件会同步到本机这个位置，之后两边自动同步。本机文件夹不存在会自动创建。"))
+            }),
         )
 }
 
@@ -970,12 +1044,7 @@ fn status_screen(
                                 .text_color(move || theme().muted_foreground),
                             ),
                     )
-                    .child(button("打开", false, move || {
-                        let f = r.get_untracked().local;
-                        spawn(async move {
-                            let _ = open_path(f).await;
-                        });
-                    }))
+                    .child(button("打开", false, move || open_folder(r.get_untracked().local)))
             },
         )))
         // Activity.
@@ -1178,7 +1247,7 @@ fn settings_screen(
                                 .otherwise(move || view().flex_row().child(button("添加文件夹…", false, add_folder))),
                             )
                             .child(
-                                text("每个本机文件夹对应服务器上的一个文件夹，改完点下面的“保存”生效；OneDrive 里的文件夹也可以添加（完整同步）。移除后不再同步：已下载的文件留在原处，没下载的占位符会去掉，服务器上的文件不受影响。")
+                                text("每个本机文件夹对应服务器上的一个文件夹。添加后立即开始同步；移除要点下面的“保存”生效。OneDrive 里的文件夹也可以添加（完整同步）。移除后不再同步：已下载的文件留在原处，没下载的占位符会去掉，服务器上的文件不受影响。")
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             ),
