@@ -342,3 +342,53 @@ fn folders_map_to_server_directories() {
     assert_eq!(root.read("文档/Sub/b.txt").as_deref(), Some(&b"nested"[..]));
     assert_eq!(root.read("文档/old.txt").as_deref(), Some(&b"old"[..]));
 }
+
+/// The status page's last sync and recent activity outlive a restart (and
+/// so a reinstall): they are kept next to the state database.
+#[test]
+fn history_survives_a_restart() {
+    use tide_sync::runner::{Phase, Settings, SyncHandle};
+    let srv = server();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    let f = folder.join("a.txt");
+    fs::write(&f, b"hello").unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&f, old).unwrap();
+    let settings = Settings {
+        server: srv.url.clone(),
+        token: TOKEN.into(),
+        folder: folder.clone(),
+        state_path: dir.path().join("state").join("s.db"),
+        device: "a".into(),
+        mapping: Default::default(),
+    };
+    let wait_idle = |h: &SyncHandle| {
+        for _ in 0..100 {
+            if h.snapshot().phase == Phase::Idle {
+                return h.snapshot();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("no pass finished: {:?}", h.snapshot().phase);
+    };
+    let h = SyncHandle::start(settings.clone(), None).unwrap();
+    let first = wait_idle(&h);
+    h.stop();
+    assert!(first.last_sync.is_some());
+    assert!(first.recent.iter().any(|e| e.kind == EventKind::Uploaded && e.path == "a.txt"));
+
+    let h = SyncHandle::start(settings.clone(), None).unwrap();
+    let again = h.snapshot();
+    h.stop();
+    assert!(again.last_sync >= first.last_sync);
+    assert!(again.recent.iter().any(|e| e.kind == EventKind::Uploaded && e.path == "a.txt"));
+
+    // A client from before the history was saved: rebuilt from its files.
+    fs::remove_file(tide_sync::runner::saved_path(&settings.state_path)).unwrap();
+    let h = SyncHandle::start(settings, None).unwrap();
+    let rebuilt = h.snapshot();
+    h.stop();
+    assert!(rebuilt.recent.iter().any(|e| e.kind == EventKind::Synced && e.path == "a.txt"));
+}

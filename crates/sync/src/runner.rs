@@ -91,16 +91,24 @@ impl SyncHandle {
             identity = format!("{identity}
 {}", settings.mapping.remote);
         }
-        if state.bind(&settings.server, &identity)? {
+        let fresh = state.bind(&settings.server, &identity)?;
+        if fresh {
             tracing::info!("server or folder changed: merging afresh");
         }
         let api = Api::new(&settings.server, &settings.token);
 
+        // What the last run showed, so a restart (or a reinstall) starts
+        // with it instead of an empty history.
+        let saved_at = saved_path(&settings.state_path);
+        let mut saved = if fresh { Saved::default() } else { Saved::load(&saved_at) };
+        if saved.recent.is_empty() {
+            saved.recent = rebuilt_history(&state);
+        }
         let snap = Arc::new(Mutex::new(Snapshot {
             phase: Phase::Starting,
-            last_sync: None,
+            last_sync: saved.last_sync,
             synced_files: state.count().unwrap_or(0),
-            recent: VecDeque::new(),
+            recent: saved.recent,
         }));
         let sink: Sink = {
             let snap = snap.clone();
@@ -146,7 +154,7 @@ impl SyncHandle {
             let (tx, snap) = (tx.clone(), snap.clone());
             thread::Builder::new()
                 .name("tide-sync".into())
-                .spawn(move || worker(engine, folder, rx, tx, snap, cursor))?
+                .spawn(move || worker(engine, folder, rx, tx, snap, cursor, saved_at))?
         };
         Ok(Self { tx, snap, stop, worker: Some(worker) })
     }
@@ -190,7 +198,12 @@ fn worker(
     tx: Sender<Cmd>,
     snap: Arc<Mutex<Snapshot>>,
     cursor: Arc<AtomicI64>,
+    saved: PathBuf,
 ) {
+    let save = || {
+        let s = snap.lock().unwrap();
+        Saved { last_sync: s.last_sync, recent: s.recent.clone() }.store(&saved);
+    };
     let set_phase = |p: Phase| snap.lock().unwrap().phase = p;
 
     // Local changes: wake on any event outside our own temporaries.
@@ -240,11 +253,12 @@ fn worker(
                 }
             }
             cursor.store(engine.cursor(), Ordering::Relaxed);
+            save();
         }
 
         let cmd = rx.recv_timeout(wait);
         match cmd {
-            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return save(),
             Err(RecvTimeoutError::Timeout) => due = true,
             Ok(Cmd::Pause(p)) => {
                 paused = p;
@@ -263,12 +277,62 @@ fn worker(
                             paused = p;
                             set_phase(if p { Phase::Paused } else { Phase::Idle });
                         }
-                        Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return save(),
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
                 due = true;
             }
+        }
+    }
+}
+
+/// The status page's history: kept next to the state database, in
+/// `<id>.db.status.json`, across restarts and reinstalls.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    #[serde(default)]
+    last_sync: Option<i64>,
+    #[serde(default)]
+    recent: VecDeque<Event>,
+}
+
+/// The newest files of the state database as [`EventKind::Synced`] events:
+/// a history for a client that kept none (versions before it was saved).
+fn rebuilt_history(state: &StateDb) -> VecDeque<Event> {
+    let mut all = state.all().unwrap_or_default();
+    all.sort_by_key(|(_, b)| std::cmp::Reverse(b.lmtime));
+    all.into_iter()
+        .take(RECENT)
+        .map(|(_, b)| Event { kind: crate::EventKind::Synced, path: b.path, detail: String::new(), at: b.lmtime })
+        .collect()
+}
+
+/// Where [`Saved`] lives for the state database at `state_path`.
+pub fn saved_path(state_path: &std::path::Path) -> PathBuf {
+    let mut p = state_path.as_os_str().to_owned();
+    p.push(".status.json");
+    PathBuf::from(p)
+}
+
+impl Saved {
+    fn load(path: &std::path::Path) -> Saved {
+        let mut s: Saved = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.recent.truncate(RECENT);
+        s
+    }
+
+    /// Written whole to a temporary file first: a crash leaves the old one.
+    fn store(&self, path: &std::path::Path) {
+        let Ok(json) = serde_json::to_vec(self) else { return };
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+            tracing::warn!("saving the sync history to {} failed", path.display());
         }
     }
 }

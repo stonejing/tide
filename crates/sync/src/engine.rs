@@ -34,7 +34,7 @@ const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 /// "delete them all".
 const EMPTY_GUARD: usize = 10;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     Uploaded,
     Downloaded,
@@ -46,10 +46,13 @@ pub enum EventKind {
     Conflict,
     /// Not synced: `detail` says why.
     Skipped,
+    /// In sync, direction unknown: history rebuilt from the state database
+    /// for a client that kept none (`at` is the file's time).
+    Synced,
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub kind: EventKind,
     pub path: String,
@@ -141,7 +144,7 @@ impl Engine {
             EventKind::DeletedLocal | EventKind::DeletedRemote => self.stats.deleted += 1,
             EventKind::Conflict => self.stats.conflicts += 1,
             EventKind::Error => self.stats.errors += 1,
-            EventKind::Skipped => {}
+            EventKind::Skipped | EventKind::Synced => {}
         }
         let event = Event { kind, path: path.to_owned(), detail: detail.into(), at: now_ms() };
         tracing::info!("{:?} {} {}", event.kind, event.path, event.detail);

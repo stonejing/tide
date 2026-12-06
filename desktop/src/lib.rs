@@ -260,7 +260,7 @@ mod cloud {
     fn release(root: &SyncRoot, folder: &Path) -> anyhow::Result<()> {
         root.unregister()?;
         let state = default_state_path(&folder.canonicalize().unwrap_or(folder.to_path_buf()));
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", ".status.json"] {
             let mut p = state.clone().into_os_string();
             p.push(suffix);
             let _ = std::fs::remove_file(p);
@@ -315,6 +315,7 @@ fn verb(kind: &EventKind) -> &'static str {
         EventKind::DeletedRemote => "已删除（服务器）",
         EventKind::Conflict => "冲突",
         EventKind::Skipped => "跳过",
+        EventKind::Synced => "已同步",
         EventKind::Error => "错误",
     }
 }
