@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The server a new installation connects to. A build for another server
-/// sets `TIDE_SERVER`.
+/// The server a new installation suggests; empty, the user types their own.
+/// A build for one server's users sets `TIDE_SERVER`.
 pub const DEFAULT_SERVER: &str = match option_env!("TIDE_SERVER") {
     Some(s) => s,
-    None => "https://drive.stonejing.com",
+    None => "",
 };
 
 /// Where the first folder goes unless another is chosen: `Tide` in the
@@ -153,6 +153,23 @@ pub fn remote_for(local: &str, taken: &[Folder]) -> String {
     (2..).map(|n| format!("{base} {n}")).find(|n| !used(n)).unwrap()
 }
 
+/// A server address as typed: `drive.example.com/` → `https://drive.example.com`.
+pub fn clean_server(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("请填写服务器地址，比如 https://drive.example.com".into());
+    }
+    let s = if s.contains("://") { s.to_string() } else { format!("https://{s}") };
+    match s.split_once("://") {
+        Some((scheme @ ("http" | "https"), host))
+            if !host.trim_matches('/').is_empty() && !host.contains(char::is_whitespace) =>
+        {
+            Ok(format!("{scheme}://{}", host.trim_end_matches('/')))
+        }
+        _ => Err("服务器地址要以 https:// 或 http:// 开头".into()),
+    }
+}
+
 /// A server directory as typed: `/文档/工作/` → `文档/工作`, "" for the whole server.
 pub fn clean_remote(s: &str) -> Result<String, String> {
     let r = s.trim().replace('\\', "/");
@@ -182,6 +199,16 @@ pub fn ensure_local(local: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_are_cleaned() {
+        assert_eq!(clean_server(" https://drive.example.com/ ").unwrap(), "https://drive.example.com");
+        assert_eq!(clean_server("drive.example.com").unwrap(), "https://drive.example.com");
+        assert_eq!(clean_server("http://192.168.1.5:18130").unwrap(), "http://192.168.1.5:18130");
+        assert!(clean_server(" ").is_err());
+        assert!(clean_server("ftp://a").is_err());
+        assert!(clean_server("https://").is_err());
+    }
 
     #[test]
     fn remotes_are_cleaned() {

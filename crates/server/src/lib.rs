@@ -38,6 +38,46 @@ pub const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// uploaded them and not committed yet.
 pub const CHUNK_GRACE: Duration = Duration::from_secs(24 * 3600);
 
+/// Reads the access token, making one first if the file is not there yet.
+/// Returns whether it was made.
+pub fn load_or_create_token(path: &Path) -> anyhow::Result<(String, bool)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            let mut bytes = [0u8; 24];
+            let token = getrandom::fill(&mut bytes)
+                .map_err(|e| anyhow::anyhow!("getting random bytes: {e}"))
+                .map(|()| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let written = token.and_then(|t| {
+                std::io::Write::write_all(&mut file, format!("{t}\n").as_bytes())?;
+                Ok(t)
+            });
+            if written.is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            Ok((written.with_context(|| format!("writing a token to {}", path.display()))?, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_token(path).map(|t| (t, false)),
+        // No right to write there, but the file may well be readable.
+        Err(e) => match read_token(path) {
+            Ok(t) => Ok((t, false)),
+            Err(_) => Err(e).with_context(|| format!("there is no token in {} and none can be made", path.display())),
+        },
+    }
+}
+
+/// Reads the access token from its file.
+pub fn read_token(path: &Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading the token from {}", path.display()))?;
+    Ok(text.trim().to_owned())
+}
+
 pub struct Server {
     db: Mutex<Connection>,
     chunks_dir: PathBuf,
@@ -664,6 +704,17 @@ mod tests {
         let conn = server.db.lock().unwrap();
         let mut stmt = conn.prepare("SELECT version FROM history WHERE path = ?1 ORDER BY version DESC").unwrap();
         stmt.query_map([path], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_token_is_made_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let (token, made) = load_or_create_token(&path).unwrap();
+        assert!(made);
+        assert_eq!(token.len(), 48);
+        assert_eq!(load_or_create_token(&path).unwrap(), (token, false));
+        assert!(load_or_create_token(&dir.path().join("missing/token")).is_err());
     }
 
     #[test]

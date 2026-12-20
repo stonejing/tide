@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "tide-cloud"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cloud-filter",
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "tide-desktop"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3226,14 +3226,14 @@ dependencies = [
 
 [[package]]
 name = "tide-proto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tide-sync"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",

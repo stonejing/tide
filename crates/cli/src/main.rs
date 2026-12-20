@@ -65,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         let mut state = StateDb::open(&state_path)?;
         state.bind(&cli.server, &folder.to_string_lossy())?;
         let mut engine = Engine::new(folder, api, state, device, print);
+        engine.set_mapping(tide_sync::Mapping::new(&cli.remote, []));
         let stats = engine.pass()?;
         println!(
             "done: {} up, {} down, {} deleted, {} conflicts, {} errors",

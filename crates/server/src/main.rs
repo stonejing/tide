@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use tide_server::{Server, dav, router};
+use tide_server::{Server, dav, load_or_create_token, read_token, router};
 
 #[derive(Parser)]
 #[command(version, about = "tide sync server")]
@@ -12,21 +12,26 @@ struct Cli {
     #[arg(long, env = "TIDE_DATA", default_value = "/srv/tide")]
     data: PathBuf,
     /// File holding the access token clients send (one line, 16+ characters).
+    /// `serve` and `token` make it with a random token if it is not there.
     #[arg(long, env = "TIDE_TOKEN_FILE", default_value = "/etc/tide/token")]
     token_file: PathBuf,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+const DEFAULT_LISTEN: &str = "127.0.0.1:18130";
+
 #[derive(Subcommand)]
 enum Command {
     /// Serve the API (the default).
     Serve {
-        #[arg(long, env = "TIDE_LISTEN", default_value = "127.0.0.1:18130")]
+        #[arg(long, env = "TIDE_LISTEN", default_value = DEFAULT_LISTEN)]
         listen: String,
     },
     /// Remove expired history and unreferenced chunks now, then exit.
     Gc,
+    /// Print the access token, making one if there is none yet.
+    Token,
     /// Manage the passwords other apps use to reach files over WebDAV. Works
     /// while the server runs; changes apply at once.
     Dav {
@@ -82,20 +87,31 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Command::Serve { listen: "127.0.0.1:18130".into() });
+    let command = cli.command.unwrap_or_else(|| Command::Serve {
+        listen: std::env::var("TIDE_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.into()),
+    });
     // Apart from the server: opening that clears uploads in progress.
     let command = match command {
         Command::Dav { command } => return dav_command(&cli.data, command),
+        Command::Token => {
+            println!("{}", load_or_create_token(&cli.token_file)?.0);
+            return Ok(());
+        }
         other => other,
     };
-    let token = std::fs::read_to_string(&cli.token_file)
-        .with_context(|| format!("reading the token from {}", cli.token_file.display()))?
-        .trim()
-        .to_owned();
+    let token = if matches!(command, Command::Serve { .. }) {
+        let (token, made) = load_or_create_token(&cli.token_file)?;
+        if made {
+            tracing::info!("made an access token in {}; `tide-server token` prints it", cli.token_file.display());
+        }
+        token
+    } else {
+        read_token(&cli.token_file)?
+    };
     let server = Server::open(&cli.data, token)?;
 
     match command {
-        Command::Dav { .. } => unreachable!("handled above"),
+        Command::Dav { .. } | Command::Token => unreachable!("handled above"),
         Command::Gc => {
             let (n, bytes) = server.gc()?;
             println!("removed {n} chunks, {} MiB", bytes / (1024 * 1024));

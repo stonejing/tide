@@ -2,7 +2,21 @@
 
 超轻量的增量同步盘：Linux 服务端 + Windows 客户端，全部用 Rust 写。思路和坚果云、Seafile、OneDrive 一样：本地有一个同步文件夹，改动会自动双向同步；另外附带一个网页端，用来浏览、上传、下载、找回文件。
 
-日常使用、服务器维护和找回文件的步骤见 [docs/使用说明.md](docs/使用说明.md)。
+[![CI](https://github.com/stonejing/tide/actions/workflows/ci.yml/badge.svg)](https://github.com/stonejing/tide/actions/workflows/ci.yml)
+
+## 快速开始
+
+文件存在你自己的服务器上，没有公共服务。
+
+1. **服务端**：在 Linux 服务器上运行下面的命令，最后会显示访问令牌。想用 Docker 并自动配好 HTTPS，见 [部署说明](docs/部署.md)。
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/stonejing/tide/main/deploy/install.sh | sudo sh
+   ```
+
+2. **客户端**：在 [Releases](https://github.com/stonejing/tide/releases/latest) 下载 `Tide-Setup-版本号.exe`，安装后填自己的服务器地址和令牌。
+
+部署、升级、发布新版本见 [docs/部署.md](docs/部署.md)；日常使用、服务器维护和找回文件见 [docs/使用说明.md](docs/使用说明.md)。
 
 ```
 crates/
@@ -11,7 +25,7 @@ crates/
   sync/     客户端同步引擎：扫描、切块、三方合并、传输、后台服务
   cli/      命令行客户端 `tide`（无界面运行或调试用）
 desktop/    Windows 桌面客户端（nsh 界面，单独的 cargo workspace）
-deploy/     systemd 服务文件和 nginx 站点模板
+deploy/     服务端安装脚本、Docker、systemd、nginx 和 Caddy 配置
 ```
 
 ## 工作原理
@@ -34,31 +48,17 @@ deploy/     systemd 服务文件和 nginx 站点模板
 - **网页端预览**：点文件名直接在浏览器里看：Markdown 在浏览器里排版，文本、代码、JSON、图片、PDF、音视频都能直接打开，视频可以拖进度。TS 视频由服务端找出关键帧的位置，列成 HLS 播放列表，再由内嵌的 [hls.js](https://github.com/video-dev/hls.js) 播放。渲染和转封装全在浏览器里完成，服务端只负责传文件。
 - **Windows 文件名规则**：服务端拒绝 Windows 上不能用的文件名（如 `<>:"|?*`、`CON` 等保留名、以点或空格结尾）。只差大小写的两个路径视为同一个文件。
 
-## 服务端
+## 从源码编译
 
-```bash
-cargo build --release -p tide-server        # 在 Linux 上编译，或交叉编译到 x86_64-unknown-linux-musl
-sudo install -m755 target/release/tide-server /usr/local/bin/
-sudo useradd -r -s /usr/sbin/nologin tide
-sudo mkdir -p /srv/tide /etc/tide && sudo chown tide:tide /srv/tide
-openssl rand -base64 24 | sudo tee /etc/tide/token >/dev/null
-sudo chown tide /etc/tide/token && sudo chmod 600 /etc/tide/token
-sudo cp deploy/tide-server.service /etc/systemd/system/ && sudo systemctl enable --now tide-server
-```
+服务端（Linux）：`cargo build --release -p tide-server`。网页端编进同一个程序里，`deploy/` 下有 systemd、nginx、Caddy 和 Docker 的配置。
 
-前面用 nginx 反向代理，模板见 `deploy/nginx-site.conf`。域名不要开 Cloudflare 代理，否则大文件上传会被它的请求大小上限拦下。
+桌面客户端（Windows）：`cargo run --release --manifest-path desktop/Cargo.toml` 启动，`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。编译时设环境变量 `TIDE_SERVER` 可以让它默认填好某个服务器的地址。
 
-- 网页端：`https://你的域名/`，用 `/etc/tide/token` 里的令牌登录。
-- WebDAV：`https://你的域名/dav/`，给其他程序读写文件用。每个程序用 `tide-server --data /srv/tide dav add 名字 [--dir 文件夹] [--read-only]` 单独发密码，`dav list` 查看，`dav remove 名字` 吊销；要用 `tide` 用户运行（`sudo -u tide`）。
-- 手动清理：`tide-server --data /srv/tide --token-file /etc/tide/token gc`
-
-## 客户端
+命令行客户端：
 
 ```powershell
 cargo run --release -p tide-cli -- --server https://你的域名 --token-file token.txt --folder D:\Tide
 ```
-
-加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动；`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。默认连接的服务器写在 `desktop/src/config.rs` 的 `DEFAULT_SERVER`，编译时设环境变量 `TIDE_SERVER` 可以换成别的。
 
 改界面时用预览模式：调试版设了环境变量 `TIDE_PREVIEW`（比如 `overview,dark`，取值见 `desktop/src/preview.rs`）就只显示假数据，不读写设置、不联网，也不碰 Windows 的同步根。不要用“换一个 `%APPDATA%`”的办法试运行：启动时会注销设置里没有的同步根，正在用的那些也会被注销。
 
