@@ -4,6 +4,22 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// The server a new installation connects to. A build for another server
+/// sets `TIDE_SERVER`.
+pub const DEFAULT_SERVER: &str = match option_env!("TIDE_SERVER") {
+    Some(s) => s,
+    None => "https://drive.stonejing.com",
+};
+
+/// Where the first folder goes unless another is chosen: `Tide` in the
+/// user's own folder.
+pub fn default_local() -> String {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Tide").display().to_string())
+        .unwrap_or_default()
+}
+
 /// A local folder kept in sync with a server directory.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Folder {

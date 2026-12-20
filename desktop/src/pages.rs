@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use tide_sync::api::{Api, ServerDir};
 
 use crate::ui::*;
-use crate::{Ctx, Group, Info, Page, Row, Status, cloud, config, folder_name, open_folder, server_side};
+use crate::{Ctx, Doing, Group, Info, Page, Row, Status, cloud, config, folder_name, open_folder, server_side};
 
 /// The height of the bars at the window's top, its buttons centered in it.
 pub const BAR: f32 = 48.0;
@@ -172,7 +172,7 @@ fn sidebar(cx: Ctx) -> impl IntoElement {
                         .min_w(px(0.0))
                         .gap(px(1.0))
                         .child(
-                            text(move || cx.total.get().status.label())
+                            text(move || with_count(&cx.total.get()))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate(),
@@ -191,6 +191,87 @@ fn sidebar(cx: Ctx) -> impl IntoElement {
 /// Conflicts and errors among the recent activity.
 fn attention(cx: Ctx) -> usize {
     cx.rows.get().iter().filter(|r| r.group == Group::Attention).count()
+}
+
+/// A status with how far it is: `正在同步 21/96`.
+fn with_count(i: &Info) -> String {
+    match &i.doing {
+        Some(d) if !d.count.is_empty() => format!("{} {}", i.status.label(), d.count),
+        _ => i.status.label().to_string(),
+    }
+}
+
+/// When a folder (or all) last was in step, or that it never was so far.
+fn last_sync(i: &Info) -> String {
+    if i.status == Status::Syncing && i.last == "还没有" {
+        "第一次同步，还没完成".into()
+    } else {
+        format!("上次同步：{}", i.last)
+    }
+}
+
+/// What the running passes are at, a card per folder: the file, how much of
+/// it and of everything is done. `only` is the one folder to show.
+fn doing_cards(cx: Ctx, only: Option<String>) -> impl IntoElement {
+    let named = only.is_none();
+    let items = move || {
+        let mut all: Vec<(String, Doing)> =
+            cx.infos.get().into_iter().filter_map(|i| Some((i.local, i.doing?))).collect();
+        match &only {
+            Some(local) => all.retain(|(l, _)| l == local),
+            // Every folder looks for changes now and then: no news.
+            None => all.retain(|(_, d)| !d.path.is_empty()),
+        }
+        all
+    };
+    view().gap(px(12.0)).child(each(items, |(l, _): &(String, Doing)| l.clone(), move |d, _| {
+        let folder = folder_name(&d.get_untracked().0);
+        let doing = move || d.get().1;
+        let has_file = move || !doing().path.is_empty();
+        card()
+            .p(px(16.0))
+            .gap(px(10.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg(move || icon_src(doing().glyph)).w(px(15.0)).h(px(15.0)).flex_shrink_0().text_color(move || theme().primary))
+                    .child(
+                        text(move || if named { format!("{} · {folder}", doing().verb) } else { doing().verb.to_string() })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .truncate()
+                            .text_color(move || theme().primary),
+                    ),
+            )
+            .child(when(has_file, move || {
+                view()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .gap(px(2.0))
+                            .child(
+                                text(move || doing().path.rsplit('/').next().unwrap_or("").to_string())
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            )
+                            .child(when(move || doing().path.contains('/'), move || {
+                                hint(move || doing().path.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default())
+                                    .truncate()
+                            })),
+                    )
+                    .child(bar(move || doing().part))
+                    .child(
+                        view()
+                            .gap(px(2.0))
+                            .child(text(move || doing().amount).text_size(px(13.0)))
+                            .child(when(move || !doing().overall.is_empty(), move || hint(move || doing().overall))),
+                    )
+            }))
+    }))
 }
 
 fn host(server: &str) -> String {
@@ -270,7 +351,7 @@ fn overview(cx: Ctx) -> impl IntoElement {
                                     .child(hint(move || match status() {
                                         Status::Paused => "继续之前，两边的改动都不会同步".to_string(),
                                         Status::Offline => "会自动重试，本机的改动连上后再上传".to_string(),
-                                        _ => format!("上次同步：{}", cx.total.get().last),
+                                        _ => last_sync(&cx.total.get()),
                                     })),
                             )
                             .child(
@@ -282,6 +363,7 @@ fn overview(cx: Ctx) -> impl IntoElement {
                                 }),
                             ),
                     )
+                    .child(doing_cards(cx, None))
                     .child(banner(move || cx.total.get().problem))
                     .child(
                         view()
@@ -366,7 +448,7 @@ fn folder_row(cx: Ctx, f: config::Folder, below: impl Fn() -> bool + 'static) ->
                             .text_color(muted),
                     ),
             )
-            .child(status_pill(move || info(cx, &state).status))
+            .child(status_pill(move || info(cx, &state)))
             .child(icon_button("open", "在资源管理器中打开", move || open_folder(opened.clone()))),
     )
 }
@@ -384,15 +466,15 @@ fn tinted(glyph: &'static str, color: impl Fn() -> AdaptiveColor + Copy + 'stati
         .child(icon(glyph, 16.0).text_color(color))
 }
 
-fn status_pill(status: impl Fn() -> Status + Clone + 'static) -> impl IntoElement {
-    let label = status.clone();
+fn status_pill(info: impl Fn() -> Info + Clone + 'static) -> impl IntoElement {
+    let label = info.clone();
     view()
         .flex_row()
         .items_center()
         .flex_shrink_0()
         .gap(px(6.0))
-        .child(status_dot(status))
-        .child(text(move || label().label()).text_size(px(12.0)).text_color(muted))
+        .child(status_dot(move || info().status))
+        .child(text(move || with_count(&label())).text_size(px(12.0)).text_color(muted))
 }
 
 /// Activity in a card; `named` adds each row's folder.
@@ -516,7 +598,7 @@ fn folder(cx: Ctx, local: String) -> impl IntoElement {
             .child(text(label).text_size(px(13.0)).w(px(72.0)).flex_shrink_0().text_color(muted))
             .child(text(value).text_size(px(13.0)).flex_1().number_of_lines(2))
     };
-    let path = local.clone();
+    let (path, busy) = (local.clone(), local.clone());
     page(
         folder_name(&local),
         view()
@@ -543,11 +625,12 @@ fn folder(cx: Ctx, local: String) -> impl IntoElement {
                                     )
                                     .child(hint(move || {
                                         let s = state.get();
-                                        format!("{} 个文件 · 上次同步：{}", thousands(s.files), s.last)
+                                        format!("已同步 {} 个文件 · {}", thousands(s.files), last_sync(&s))
                                     })),
                             )
                             .child(button(Kind::Primary, "open", "打开文件夹", move || open_folder(opened.clone()))),
                     )
+                    .child(doing_cards(cx, Some(busy)))
                     .child(banner(move || state.get().problem))
                     .child(banner(move || cx.error.get())),
             )
@@ -699,11 +782,12 @@ fn settings(cx: Ctx) -> impl IntoElement {
                         .child(divider())
                         .child(switch_row(
                             "开机自动启动",
-                            "登录 Windows 后在托盘里开始同步。",
+                            "登录 Windows 后在托盘里开始同步，不弹出窗口。",
                             cx.autostart,
                             move || cx.toggle_autostart(),
                         )),
                 ))
+                .child(banner(move || cx.autostart_error.get()))
                 .child(group(
                     "断开",
                     "",
@@ -740,7 +824,9 @@ fn settings(cx: Ctx) -> impl IntoElement {
 }
 
 /// The first run: what Tide is on the left, the connection on the right.
+/// The server is known; only the token has to be typed.
 fn setup(cx: Ctx) -> impl IntoElement {
+    let other = signal(false);
     let point = |glyph: &'static str, title: &'static str, about: &'static str| {
         view()
             .flex_row()
@@ -779,8 +865,26 @@ fn setup(cx: Ctx) -> impl IntoElement {
                         card()
                             .p(px(16.0))
                             .gap(px(14.0))
-                            .child(field("服务器地址", text_input(cx.server, "https://drive.example.com", false)))
-                            .child(field("访问令牌", text_input(cx.token, "服务器 /etc/tide/token 里的内容", true))),
+                            .child(when(move || other.get(), move || {
+                                field("服务器地址", text_input(cx.server, config::DEFAULT_SERVER, false))
+                            })
+                            .otherwise(move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(tinted("server", || theme().primary))
+                                    .child(
+                                        text(move || host(&cx.server.get()))
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .flex_1(),
+                                    )
+                                    .child(button(Kind::Secondary, "", "换服务器", move || other.set(true)))
+                            }))
+                            .child(field("访问令牌", text_input(cx.token, "服务器 /etc/tide/token 里的内容", true)))
+                            .child(hint("令牌相当于密码，每台电脑只要填一次，之后会记住。")),
                     ))
                     .child(group("第一个同步的文件夹", "以后可以再添加别的文件夹", folder_picker(cx)))
                     .child(banner(move || cx.error.get()))

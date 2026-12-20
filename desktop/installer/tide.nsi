@@ -20,6 +20,8 @@ Unicode true
 
 !define EXE "tide-desktop.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tide"
+; Where Tide was last installed; kept when it is uninstalled.
+!define APP_KEY "Software\Tide"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 ; The app's id (nsh.json): the name of its "start at login" value.
 !define APP_ID "com.stonejing.tide"
@@ -51,6 +53,17 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "stonejing"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+; Installs where Tide was before: the uninstall entry has the place
+; (InstallDirRegKey), APP_KEY after an uninstall. /D= on the command line wins.
+Function .onInit
+  ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Tide"
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+    ${If} $0 != ""
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 ; A running Tide holds its exe open; it starts again from the finish page.
 ; Ending it takes a moment (it lets go of its sync roots), so wait until
@@ -87,6 +100,7 @@ Section "Tide"
   CreateShortcut "$SMPROGRAMS\Tide.lnk" "$INSTDIR\${EXE}"
   CreateShortcut "$DESKTOP\Tide.lnk" "$INSTDIR\${EXE}"
 
+  WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Tide 同步盘"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "stonejing"
@@ -97,11 +111,13 @@ Section "Tide"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   ; In KB, for Settings → Apps.
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 12000
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 26300
 SectionEnd
 
 Section "Uninstall"
   !insertmacro StopTide
+  ; Versions before 0.3.1 did not keep the place.
+  WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   ; Unregister the sync roots: Windows removes the placeholders, downloaded
   ; files stay. Settings in %APPDATA%\tide stay for a reinstall.
   ExecWait '"$INSTDIR\${EXE}" --uninstall'

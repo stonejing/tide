@@ -58,7 +58,7 @@ sudo cp deploy/tide-server.service /etc/systemd/system/ && sudo systemctl enable
 cargo run --release -p tide-cli -- --server https://你的域名 --token-file token.txt --folder D:\Tide
 ```
 
-加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动；`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。
+加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动；`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。默认连接的服务器写在 `desktop/src/config.rs` 的 `DEFAULT_SERVER`，编译时设环境变量 `TIDE_SERVER` 可以换成别的。
 
 改界面时用预览模式：调试版设了环境变量 `TIDE_PREVIEW`（比如 `overview,dark`，取值见 `desktop/src/preview.rs`）就只显示假数据，不读写设置、不联网，也不碰 Windows 的同步根。不要用“换一个 `%APPDATA%`”的办法试运行：启动时会注销设置里没有的同步根，正在用的那些也会被注销。
 

@@ -1,6 +1,6 @@
 [package]
 name = "tide-desktop"
-version = "0.3.0"
+version = "0.3.4"
 edition = "2024"
 publish = false
 
@@ -33,4 +33,5 @@ nsh-platform-macos = { version = "0.8.0", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tide-cloud = { path = "../crates/cloud" }
+winreg = "0.55"
 nsh-platform-windows = { version = "0.8.0", default-features = false, features = ["svg"] }

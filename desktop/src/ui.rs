@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 use crate::Status;
 
 /// An icon's SVG: 24 x 24, stroked in the element's text color.
-fn icon_src(name: &str) -> ImageSrc {
+pub fn icon_src(name: &str) -> ImageSrc {
     let body = match name {
         "overview" => r#"<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>"#,
         "activity" => r#"<path d="M22 12h-4l-3 8L9 4l-3 8H2"/>"#,
@@ -183,6 +183,13 @@ pub fn icon_button(glyph: &'static str, label: &'static str, on_press: impl Fn()
 
 pub fn card() -> View {
     view().rounded(px(12.0)).border_1().border_color(move || theme().border).bg(move || theme().card)
+}
+
+/// A progress bar, `part` of it (0 to 1) filled.
+pub fn bar(part: impl Fn() -> f32 + 'static) -> impl IntoElement {
+    view().h(px(6.0)).flex_shrink_0().rounded(px(3.0)).overflow_hidden().bg(move || theme().secondary).child(
+        view().h(px(6.0)).w(move || relative(part())).rounded(px(3.0)).bg(move || theme().primary),
+    )
 }
 
 pub fn divider() -> impl IntoElement {

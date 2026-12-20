@@ -21,7 +21,11 @@ fn main() -> std::process::ExitCode {
     let _instance = match single_instance() {
         Some(lock) => Some(lock),
         None if tide_desktop::is_preview() => None,
-        None => return std::process::ExitCode::SUCCESS,
+        None => {
+            // The running one may have only its tray icon: have it show.
+            tide_desktop::ask_to_show();
+            return std::process::ExitCode::SUCCESS;
+        }
     };
     let code = platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<tide_desktop::App>().tokens(tide_desktop::tokens())),
@@ -30,6 +34,9 @@ fn main() -> std::process::ExitCode {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.stonejing.tide".to_owned(),
             size: (980, 680),
+            // "Start at login" does nothing without it.
+            #[cfg(target_os = "windows")]
+            login_item: true,
             ..Default::default()
         },
     );

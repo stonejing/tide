@@ -6,9 +6,10 @@
 //!
 //! `TIDE_PREVIEW` is a page (`overview`, `activity`, `folder`, `add`,
 //! `settings`, `setup`) and any of `dark`, `light`, `syncing`, `paused`,
-//! `offline`, `empty`, separated by commas.
+//! `offline`, `empty`, separated by commas. With `autostart` the switch for
+//! starting at login is the real one, for this exe.
 
-use tide_sync::{Event, EventKind, Phase, Snapshot};
+use tide_sync::{Activity, Event, EventKind, Phase, Snapshot, Step};
 
 use crate::config::{Config, Folder};
 use crate::{FolderState, Page, now_ms};
@@ -92,6 +93,17 @@ pub fn states(folders: &[Folder], paused: bool) -> Vec<FolderState> {
                     _ => Phase::Idle,
                 },
                 last_sync: Some(now - 8000),
+                activity: (has("syncing") && !paused && i == 1).then(|| Activity {
+                    step: if has("reading") { Step::Reading } else { Step::Uploading },
+                    path: "Inception (2010) [1080p]/Inception.2010.1080p.BrRip.x264.YIFY.mp4".into(),
+                    done: 1_254_000_000 + (now as u64 / 1000 % 100) * 2_000_000,
+                    size: 1_991_346_871,
+                    files_done: 20,
+                    files_total: 96,
+                    bytes_done: 2_650_000_000,
+                    bytes_total: 34_700_000_000,
+                    speed: 1_830_000,
+                }),
                 synced_files: [1284, 326, 5127].get(i).copied().unwrap_or(0),
                 recent: if has("empty") { Default::default() } else { recent.get(i).cloned().unwrap_or_default().into() },
             },

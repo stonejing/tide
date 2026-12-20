@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "tide-desktop"
-version = "0.3.0"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3220,6 +3220,7 @@ dependencies = [
  "tide-cloud",
  "tide-proto",
  "tide-sync",
+ "winreg",
  "winresource",
 ]
 

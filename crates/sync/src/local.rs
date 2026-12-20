@@ -36,6 +36,8 @@ fn attributes(_: &fs::Metadata) -> u32 {
 
 pub struct Scan {
     pub files: Vec<LocalFile>,
+    /// Directories below the root, relative and `/`-separated.
+    pub dirs: Vec<String>,
     /// Paths that exist but cannot be synced (a name the server refuses).
     pub skipped: Vec<String>,
     /// Whether some directory or file could not be read. A pass then must
@@ -75,7 +77,7 @@ pub fn stat(root: &Path, rel: &str) -> Option<(u64, i64)> {
 }
 
 pub fn scan(root: &Path) -> anyhow::Result<Scan> {
-    let mut out = Scan { files: Vec::new(), skipped: Vec::new(), incomplete: false };
+    let mut out = Scan { files: Vec::new(), dirs: Vec::new(), skipped: Vec::new(), incomplete: false };
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -89,16 +91,24 @@ pub fn scan(root: &Path) -> anyhow::Result<Scan> {
                 continue;
             }
         };
-        if !entry.file_type().is_file() {
+        let is_dir = entry.file_type().is_dir();
+        if entry.depth() == 0 || !(is_dir || entry.file_type().is_file()) {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else { continue };
         let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
         let Some(parts) = parts else {
+            if is_dir {
+                continue;
+            }
             out.skipped.push(rel.to_string_lossy().into_owned());
             continue;
         };
         let rel = parts.join("/");
+        if is_dir {
+            out.dirs.push(rel);
+            continue;
+        }
         if !valid_path(&rel) {
             out.skipped.push(rel);
             continue;
@@ -128,6 +138,11 @@ pub struct Chunked {
 }
 
 pub fn chunk_file(path: &Path) -> anyhow::Result<Chunked> {
+    chunk_file_with(path, |_| Ok(()))
+}
+
+/// `each` hears the size of every chunk read; its error ends the reading.
+pub fn chunk_file_with(path: &Path, mut each: impl FnMut(u64) -> anyhow::Result<()>) -> anyhow::Result<Chunked> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut whole = blake3::Hasher::new();
     let mut chunks = Vec::new();
@@ -140,6 +155,7 @@ pub fn chunk_file(path: &Path) -> anyhow::Result<Chunked> {
             ChunkRef { h: blake3::hash(&chunk.data).to_hex().to_string(), n: chunk.length as u32 },
             chunk.offset,
         ));
+        each(chunk.length as u64)?;
     }
     Ok(Chunked { hash: whole.finalize().to_hex().to_string(), size, chunks })
 }

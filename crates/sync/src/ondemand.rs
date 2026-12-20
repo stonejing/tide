@@ -22,8 +22,9 @@ pub trait OnDemand: Send {
     /// downloaded in full): mark it as in sync.
     fn synced(&mut self, root: &Path, rel: &str, base: &Base) -> anyhow::Result<()>;
 
-    /// After each scan of the folder, with what was last synced per path
-    /// key: bring files to the availability the user asked for (download
-    /// pinned ones, free unpinned ones) and adopt synced plain files.
-    fn scanned(&mut self, _root: &Path, _files: &[LocalFile], _bases: &HashMap<String, Base>) {}
+    /// After each scan of the folder, with its files and directories and
+    /// what was last synced per path key: bring files to the availability
+    /// the user asked for (download pinned ones, free unpinned ones) and
+    /// adopt synced plain files.
+    fn scanned(&mut self, _root: &Path, _files: &[LocalFile], _dirs: &[String], _bases: &HashMap<String, Base>) {}
 }

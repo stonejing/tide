@@ -306,3 +306,27 @@ fn onedrive_folders_are_recognised() {
     println!("{} -> {found:?}", onedrive.display());
     assert_eq!(tide_cloud::foreign_root(Path::new(env!("CARGO_TARGET_TMPDIR"))), None);
 }
+
+/// What File Explorer's Status column shows: files waiting for their upload
+/// as not in sync yet, uploaded ones and folders without files as in sync.
+#[test]
+fn explorer_status() {
+    let mut rig = Rig::new();
+    write(&rig.plain_path("online.txt"), b"hello");
+    rig.sync_plain();
+    rig.sync_cloud();
+    let in_sync = |p: &Path| Placeholder::open(p).unwrap().info().unwrap().is_some_and(|i| i.is_in_sync());
+
+    let (file, empty, inner) = (rig.cloud_path("sub/new.txt"), rig.cloud_path("empty"), rig.cloud_path("empty/inner"));
+    write(&file, b"new");
+    fs::create_dir_all(&inner).unwrap();
+    assert!(!in_sync(&file) && !in_sync(&empty));
+
+    let s = rig.sync_cloud();
+    assert_eq!((s.uploaded, s.errors), (1, 0));
+    for p in [&file, &rig.cloud_path("sub"), &empty, &inner, &rig.cloud_path("online.txt")] {
+        assert!(in_sync(p), "{} should be in sync", p.display());
+    }
+    assert!(dehydrated(&rig.cloud_path("online.txt")));
+    assert!(!dehydrated(&file));
+}

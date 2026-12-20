@@ -15,6 +15,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::api::{Api, is_offline};
 use crate::engine::{Engine, Event, Sink};
 use crate::local;
+use crate::progress::{Activity, Progress, is_interrupted};
 use crate::state::StateDb;
 
 const RESCAN: Duration = Duration::from_secs(300);
@@ -50,6 +51,8 @@ pub struct Snapshot {
     /// Unix ms of the last pass that finished.
     pub last_sync: Option<i64>,
     pub synced_files: u64,
+    /// What the pass at hand is doing; `None` between passes.
+    pub activity: Option<Activity>,
     /// Newest first.
     pub recent: VecDeque<Event>,
 }
@@ -63,6 +66,9 @@ enum Cmd {
 pub struct SyncHandle {
     tx: Sender<Cmd>,
     snap: Arc<Mutex<Snapshot>>,
+    progress: Progress,
+    /// For counting the files while a pass runs.
+    count: Mutex<StateDb>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -95,6 +101,7 @@ impl SyncHandle {
         if fresh {
             tracing::info!("server or folder changed: merging afresh");
         }
+        let count = Mutex::new(StateDb::open(&settings.state_path)?);
         let api = Api::new(&settings.server, &settings.token);
 
         // What the last run showed, so a restart (or a reinstall) starts
@@ -108,6 +115,7 @@ impl SyncHandle {
             phase: Phase::Starting,
             last_sync: saved.last_sync,
             synced_files: state.count().unwrap_or(0),
+            activity: None,
             recent: saved.recent,
         }));
         let sink: Sink = {
@@ -129,6 +137,7 @@ impl SyncHandle {
             engine.set_on_demand(provider);
         }
         let cursor = Arc::new(AtomicI64::new(engine.cursor()));
+        let progress = engine.progress();
 
         // Long polling: wake the worker when the server has news.
         {
@@ -156,28 +165,40 @@ impl SyncHandle {
                 .name("tide-sync".into())
                 .spawn(move || worker(engine, folder, rx, tx, snap, cursor, saved_at))?
         };
-        Ok(Self { tx, snap, stop, worker: Some(worker) })
+        Ok(Self { tx, snap, progress, count, stop, worker: Some(worker) })
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.snap.lock().unwrap().clone()
+        let mut s = self.snap.lock().unwrap().clone();
+        if s.phase == Phase::Syncing {
+            s.activity = Some(self.progress.activity());
+            // The worker counts when a pass ends, which may take hours.
+            if let Ok(n) = self.count.lock().unwrap().count() {
+                s.synced_files = n;
+            }
+        }
+        s
     }
 
     pub fn sync_now(&self) {
         let _ = self.tx.send(Cmd::Trigger);
     }
 
+    /// Pausing interrupts the pass at hand; what it uploaded is kept, and
+    /// resuming goes on from there.
     pub fn set_paused(&self, paused: bool) {
+        self.progress.interrupt(paused);
         let _ = self.tx.send(Cmd::Pause(paused));
     }
 
-    /// Stops after the pass in progress, if any.
+    /// Stops, interrupting the pass at hand.
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.progress.interrupt(true);
         let _ = self.tx.send(Cmd::Stop);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -243,6 +264,12 @@ fn worker(
                     drop(s);
                     wait = if stats.dirty { Duration::from_secs(3) } else { RESCAN };
                 }
+                // The command that interrupted it comes next.
+                Err(e) if is_interrupted(&e) => {
+                    snap.lock().unwrap().synced_files = engine.synced_files();
+                    due = true;
+                    wait = RESCAN;
+                }
                 Err(e) => {
                     failures += 1;
                     let msg = format!("{e:#}");
@@ -265,6 +292,7 @@ fn worker(
                 if p {
                     set_phase(Phase::Paused);
                 } else {
+                    set_phase(Phase::Syncing);
                     due = true;
                 }
             }
@@ -275,7 +303,7 @@ fn worker(
                         Ok(Cmd::Trigger) => continue,
                         Ok(Cmd::Pause(p)) => {
                             paused = p;
-                            set_phase(if p { Phase::Paused } else { Phase::Idle });
+                            set_phase(if p { Phase::Paused } else { Phase::Syncing });
                         }
                         Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return save(),
                         Err(RecvTimeoutError::Timeout) => break,

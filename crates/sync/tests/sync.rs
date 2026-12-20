@@ -392,3 +392,75 @@ fn history_survives_a_restart() {
     h.stop();
     assert!(rebuilt.recent.iter().any(|e| e.kind == EventKind::Synced && e.path == "a.txt"));
 }
+
+/// While a pass runs, the snapshot tells which file it is at, how far it
+/// is and how many files are synced; pausing and stopping do not wait for
+/// the pass to end.
+#[test]
+fn a_running_pass_is_shown_and_can_be_paused() {
+    use std::time::{Duration, Instant};
+    use tide_sync::runner::{Phase, Settings, SyncHandle};
+    use tide_sync::{Activity, Step};
+    let srv = server();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    const BIG: usize = 96 * 1024 * 1024;
+    let mut x = 1u32;
+    let noise: Vec<u8> = (0..BIG)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect();
+    for (name, data) in [("a.txt", &b"hello"[..]), ("b.bin", &noise), ("c.bin", &noise[1..])] {
+        fs::write(folder.join(name), data).unwrap();
+        filetime::set_file_mtime(folder.join(name), old).unwrap();
+    }
+    let total = (5 + BIG + BIG - 1) as u64;
+    let h = SyncHandle::start(
+        Settings {
+            server: srv.url.clone(),
+            token: TOKEN.into(),
+            folder: folder.clone(),
+            state_path: dir.path().join("state").join("s.db"),
+            device: "a".into(),
+            mapping: Default::default(),
+        },
+        None,
+    )
+    .unwrap();
+    let until = |what: &str, ok: &dyn Fn(&tide_sync::Snapshot) -> bool| {
+        let start = Instant::now();
+        loop {
+            let s = h.snapshot();
+            if ok(&s) {
+                return s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "waiting for {what}: {:?} {:?}", s.phase, s.activity);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let at = |s: &tide_sync::Snapshot, f: &dyn Fn(&Activity) -> bool| s.activity.as_ref().is_some_and(f);
+
+    let s = until("b.bin to upload", &|s| at(s, &|a| a.step == Step::Uploading && a.path == "b.bin" && a.done > 0));
+    let a = s.activity.unwrap();
+    assert_eq!((a.size, a.files_done, a.files_total, a.bytes_total), (BIG as u64, 1, 3, total));
+    assert_eq!(a.bytes_done, 5 + a.done);
+    assert!(a.speed > 0);
+    assert_eq!(s.synced_files, 1, "counted before the pass ends");
+
+    h.set_paused(true);
+    let s = until("the pause", &|s| s.phase == Phase::Paused);
+    assert!(s.synced_files < 3, "paused in the middle");
+    assert!(s.activity.is_none());
+
+    h.set_paused(false);
+    let s = until("the end", &|s| s.phase == Phase::Idle);
+    assert_eq!((s.synced_files, s.activity), (3, None));
+    assert!(!s.recent.iter().any(|e| e.kind == EventKind::Error));
+    h.stop();
+}

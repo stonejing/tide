@@ -12,7 +12,12 @@ anyhow.workspace = true
 tracing.workspace = true
 cloud-filter = "0.1"
 winreg = "0.55"
-windows = { version = "0.62", features = ["Win32_UI_Shell"] }
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tide-server.workspace = true

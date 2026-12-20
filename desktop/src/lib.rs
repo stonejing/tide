@@ -25,7 +25,7 @@ use nsh_core::prelude::*;
 use tide_proto::path_key;
 use tide_sync::api::Api;
 use tide_sync::runner::{default_state_path, device_name};
-use tide_sync::{EventKind, Mapping, Phase, Settings, Snapshot, SyncHandle};
+use tide_sync::{Activity, EventKind, Mapping, Phase, Settings, Snapshot, Step, SyncHandle};
 
 pub use config::Config;
 
@@ -318,6 +318,82 @@ struct Info {
     problem: String,
     files: u64,
     last: String,
+    /// The pass at hand, `None` between passes.
+    doing: Option<Doing>,
+}
+
+/// What a folder's running pass is at, worded for the pages.
+#[derive(Clone, PartialEq, Default)]
+struct Doing {
+    /// `正在上传`, say.
+    verb: &'static str,
+    glyph: &'static str,
+    /// The file at hand, "" while looking for changes.
+    path: String,
+    /// How much of that file is done (0 to 1).
+    part: f32,
+    /// `1.2 GB / 1.9 GB · 63% · 1.7 MB/s`.
+    amount: String,
+    /// `第 21 个，共 96 个 · 总共 3.1 GB / 32 GB · 约剩 4 小时 40 分钟`.
+    overall: String,
+    /// `21/96`, "" when the number of files is not known.
+    count: String,
+}
+
+impl Doing {
+    fn of(a: &Activity) -> Doing {
+        let (verb, glyph) = match a.step {
+            Step::Checking => ("正在检查改动", "refresh"),
+            Step::Reading => ("正在读取，准备上传", "file"),
+            Step::Uploading => ("正在上传", "up"),
+            Step::Downloading => ("正在下载", "down"),
+        };
+        if a.path.is_empty() {
+            return Doing { verb, glyph, ..Doing::default() };
+        }
+        let part = if a.size == 0 { 0.0 } else { (a.done as f64 / a.size as f64).min(1.0) };
+        let mut amount = format!("{} / {} · {}%", bytes(a.done), bytes(a.size), (part * 100.0) as u32);
+        // Reading is local: no speed to tell.
+        if a.step != Step::Reading {
+            amount += &format!(" · {}/s", bytes(a.speed));
+        }
+        let (mut overall, mut count) = (String::new(), String::new());
+        if a.files_total > 0 {
+            let nth = (a.files_done + 1).min(a.files_total);
+            count = format!("{nth}/{}", a.files_total);
+            overall = format!(
+                "第 {nth} 个，共 {} 个 · 总共 {} / {}",
+                a.files_total,
+                bytes(a.bytes_done),
+                bytes(a.bytes_total)
+            );
+            let left = a.bytes_total.saturating_sub(a.bytes_done);
+            if a.speed > 0 && left > 0 {
+                overall += &format!(" · 约剩 {}", duration(left / a.speed));
+            }
+        }
+        Doing { verb, glyph, path: a.path.clone(), part: part as f32, amount, overall, count }
+    }
+}
+
+fn bytes(n: u64) -> String {
+    let mut v = n as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if v < 1000.0 {
+            return if unit == "B" || v >= 100.0 { format!("{v:.0} {unit}") } else { format!("{v:.1} {unit}") };
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1} TB")
+}
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..=59 => "不到 1 分钟".into(),
+        60..=3599 => format!("{} 分钟", secs / 60),
+        3600..=86399 => format!("{} 小时 {} 分钟", secs / 3600, secs % 3600 / 60),
+        _ => format!("{} 天 {} 小时", secs / 86400, secs % 86400 / 3600),
+    }
 }
 
 /// The kinds the activity page filters by.
@@ -412,6 +488,8 @@ struct Ctx {
     busy: Signal<bool>,
     to_tray: Signal<bool>,
     autostart: Signal<bool>,
+    /// Why the start at login could not be changed, shown next to it.
+    autostart_error: Signal<String>,
     paused: Signal<bool>,
     // Status, refreshed from the sync services.
     total: Signal<Info>,
@@ -426,15 +504,16 @@ impl Ctx {
             root: Owner::current(),
             configured: signal(saved.complete()),
             page: signal(if preview::on() { preview::page() } else { Page::Overview }),
-            server: signal(if saved.server.is_empty() { "https://".to_string() } else { saved.server.clone() }),
+            server: signal(if saved.server.is_empty() { config::DEFAULT_SERVER.to_string() } else { saved.server.clone() }),
             token: signal(saved.token.clone()),
             on_demand: signal(saved.on_demand),
-            local: signal(saved.folders.first().map(|f| f.local.clone()).unwrap_or_default()),
+            local: signal(saved.folders.first().map(|f| f.local.clone()).unwrap_or_else(config::default_local)),
             remote: signal(saved.folders.first().map(|f| f.remote.clone()).unwrap_or_default()),
             error: signal(String::new()),
             busy: signal(false),
             to_tray: signal(saved.minimize_to_tray),
             autostart: signal(false),
+            autostart_error: signal(String::new()),
             paused: signal(saved.paused),
             total: signal(Info { last: "还没有".into(), ..Info::default() }),
             infos: signal(Vec::new()),
@@ -517,6 +596,7 @@ impl Ctx {
                 problem,
                 files: s.snap.synced_files,
                 last: when(s.snap.last_sync),
+                doing: s.snap.activity.as_ref().map(Doing::of),
             });
             rows.extend(s.snap.recent.iter().map(|e| {
                 let (verb, group) = verb(&e.kind);
@@ -541,9 +621,12 @@ impl Ctx {
                     problem: "没有启动，到“概览”看原因".into(),
                     files: 0,
                     last: "还没有".into(),
+                    doing: None,
                 });
             }
         }
+        // The one transferring, for the places with room for one.
+        total.doing = infos.iter().filter_map(|i| i.doing.clone()).max_by_key(|d| !d.path.is_empty());
         if !problems.is_empty() {
             if states.len() < infos.len() {
                 total.status = Status::Error;
@@ -591,14 +674,26 @@ impl Ctx {
 
     fn toggle_autostart(&self) {
         let (this, want) = (*self, !self.autostart.get_untracked());
-        if preview::on() {
+        this.autostart_error.set(String::new());
+        if preview::on() && !preview::has("autostart") {
             return this.autostart.set(want);
         }
         self.root.run(|| {
             spawn(async move {
-                match set_launch_at_login(want).await {
-                    Ok(()) => this.autostart.set(want),
-                    Err(e) => this.error.set(format!("开机启动设置失败：{e:?}")),
+                let done = match set_launch_at_login(want).await {
+                    Ok(()) if want => start_in_tray().map_err(|e| e.to_string()),
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                };
+                // What Windows will do, whatever was asked.
+                let on = launch_at_login().await;
+                this.autostart.set(on);
+                if let Err(e) = done {
+                    this.autostart_error.set(format!("开机启动设置失败：{e}"));
+                } else if want && !on {
+                    this.autostart_error.set(
+                        "Windows 里把 Tide 的开机启动关掉了。到“设置 → 应用 → 启动”里打开 Tide，再回来看。".into(),
+                    );
                 }
             })
         });
@@ -764,6 +859,37 @@ impl Ctx {
     }
 }
 
+/// The argument of a start at login: no window, only the tray icon.
+const IN_TRAY: &str = "--background";
+
+/// Adds [`IN_TRAY`] to the login item, which nsh writes as the bare path
+/// (and still takes for its own with an argument).
+#[cfg(windows)]
+fn start_in_tray() -> std::io::Result<()> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let (run, _) =
+        RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    // The name is the app's id, as in main.rs and the installer.
+    run.set_value("com.stonejing.tide", &format!("\"{}\" {IN_TRAY}", std::env::current_exe()?.display()))
+}
+
+#[cfg(not(windows))]
+fn start_in_tray() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The file by which a second start asks the running Tide for its window.
+fn show_request() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("tide").join("show")
+}
+
+pub fn ask_to_show() {
+    // Windows' own start at login is no reason to show it.
+    if !std::env::args().any(|a| a == IN_TRAY) {
+        let _ = std::fs::write(show_request(), "");
+    }
+}
+
 /// A server directory as shown: `服务器 /文档`.
 fn server_side(remote: &str) -> String {
     if remote.is_empty() { "整个服务器".to_string() } else { format!("服务器 /{remote}") }
@@ -784,7 +910,7 @@ pub fn tokens() -> Tokens {
 #[component]
 pub fn App() -> impl IntoElement {
     let cx = Ctx::new();
-    let open = signal(true);
+    let open = signal(!std::env::args().any(|a| a == IN_TRAY));
     if preview::has("dark") {
         set_color_scheme(Appearance::Dark);
     } else if preview::has("light") {
@@ -798,11 +924,16 @@ pub fn App() -> impl IntoElement {
         let _ = start_sync(&cx.saved.get_untracked());
     }
     cx.refresh();
-    set_interval(Duration::from_millis(500), move || cx.refresh());
+    set_interval(Duration::from_millis(500), move || {
+        cx.refresh();
+        if !preview::on() && std::fs::remove_file(show_request()).is_ok() {
+            open.set(true);
+        }
+    });
 
+    // Closing the window keeps the app (and the sync) running in the tray.
+    set_quit_mode(QuitMode::Explicit);
     if !preview::on() {
-        // Closing the window keeps the app (and the sync) running in the tray.
-        set_quit_mode(QuitMode::Explicit);
         set_tray(
             tray()
                 .tooltip("Tide 同步盘")
@@ -860,4 +991,34 @@ pub fn App() -> impl IntoElement {
 #[native_module("tide/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_worded() {
+        let mut a = Activity {
+            step: Step::Uploading,
+            path: "a/b.mp4".into(),
+            done: 1 << 30,
+            size: 2 << 30,
+            files_done: 20,
+            files_total: 96,
+            bytes_done: 3 << 30,
+            bytes_total: 10 << 30,
+            speed: 1 << 20,
+        };
+        let d = Doing::of(&a);
+        assert_eq!(d.amount, "1.0 GB / 2.0 GB · 50% · 1.0 MB/s");
+        assert_eq!(d.overall, "第 21 个，共 96 个 · 总共 3.0 GB / 10.0 GB · 约剩 1 小时 59 分钟");
+        assert_eq!(d.count, "21/96");
+        // Stalled: no guess at the time left.
+        a.speed = 0;
+        let d = Doing::of(&a);
+        assert!(d.amount.ends_with("0 B/s") && !d.overall.contains("约剩"), "{d:?}", d = (d.amount, d.overall));
+        assert_eq!(Doing::of(&Activity::default()).verb, "正在检查改动");
+        assert_eq!((bytes(0), bytes(999), bytes(1023 << 10)), ("0 B".into(), "999 B".into(), "1.0 MB".into()));
+    }
 }

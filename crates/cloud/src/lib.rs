@@ -15,6 +15,7 @@
 
 #![cfg(windows)]
 
+pub mod explorer;
 pub mod nav;
 
 use std::collections::{HashMap, HashSet};
@@ -181,6 +182,7 @@ impl SyncRoot {
                     .with_context(|| format!("{} cannot be a sync root", folder.display()))?,
             )
             .with_context(|| format!("registering {} with Windows", folder.display()))?;
+        explorer::refresh(&folder); // For the Status column.
         Ok(())
     }
 
@@ -534,8 +536,26 @@ impl OnDemand for Provider {
         Ok(())
     }
 
-    fn scanned(&mut self, root: &Path, files: &[LocalFile], bases: &HashMap<String, Base>) {
+    fn scanned(&mut self, root: &Path, files: &[LocalFile], dirs: &[String], bases: &HashMap<String, Base>) {
         let root = &plain(root);
+        // Folders become in-sync placeholders with their first synced file.
+        // One without files has nothing to wait for; left alone, Explorer
+        // would show it as syncing forever.
+        let mut filled: HashSet<&str> = HashSet::new();
+        for f in files {
+            let mut path = f.path.as_str();
+            while let Some((dir, _)) = path.rsplit_once('/') {
+                if !filled.insert(dir) {
+                    break;
+                }
+                path = dir;
+            }
+        }
+        for dir in dirs.iter().filter(|d| !filled.contains(d.as_str())) {
+            if let Err(e) = self.ensure_dirs(root, &local::abs(root, dir)) {
+                tracing::debug!("marking the empty folder {dir}: {e:#}");
+            }
+        }
         for f in files {
             let key = path_key(&f.path);
             let Some(base) = bases.get(&key) else { continue };

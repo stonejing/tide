@@ -21,6 +21,7 @@ use crate::api::{Api, Outcome};
 use crate::local::{self, AtomicWrite, LocalFile};
 use crate::mapping::Mapping;
 use crate::ondemand::OnDemand;
+use crate::progress::{Progress, Step, is_interrupted};
 use crate::state::{Base, StateDb};
 
 /// Files modified more recently than this are left for a later pass: they
@@ -84,6 +85,7 @@ pub struct Engine {
     use_trash: bool,
     on_demand: Option<Box<dyn OnDemand>>,
     map: Mapping,
+    progress: Progress,
 }
 
 fn now_ms() -> i64 {
@@ -92,7 +94,7 @@ fn now_ms() -> i64 {
 
 impl Engine {
     pub fn new(root: PathBuf, api: Api, state: StateDb, device: String, sink: Sink) -> Self {
-        Self { root, api, state, device, sink, stats: PassStats::default(), use_trash: true, on_demand: None, map: Mapping::default() }
+        Self { root, api, state, device, sink, stats: PassStats::default(), use_trash: true, on_demand: None, map: Mapping::default(), progress: Progress::default() }
     }
 
     /// Whether files deleted on the server go to the recycle bin here (the
@@ -125,6 +127,11 @@ impl Engine {
         self.map = map;
     }
 
+    /// What the pass at hand is doing; also stops it.
+    pub fn progress(&self) -> Progress {
+        self.progress.clone()
+    }
+
     pub fn api(&self) -> &Api {
         &self.api
     }
@@ -154,6 +161,7 @@ impl Engine {
     /// Runs one full pass.
     pub fn pass(&mut self) -> anyhow::Result<PassStats> {
         self.stats = PassStats::default();
+        self.progress.begin();
         if !self.root.is_dir() {
             bail!("the sync folder {} is missing", self.root.display());
         }
@@ -164,6 +172,7 @@ impl Engine {
             self.pull()?;
             self.push()?;
         }
+        self.progress.begin();
         Ok(std::mem::take(&mut self.stats))
     }
 
@@ -171,9 +180,10 @@ impl Engine {
 
     fn pull(&mut self) -> anyhow::Result<()> {
         for (key, entry) in self.state.pending()? {
+            self.progress.check()?;
             match self.apply_remote(&entry) {
                 Ok(()) => self.state.remove_pending(&key)?,
-                Err(e) if crate::api::is_offline(&e) => return Err(e),
+                Err(e) if aborts(&e) => return Err(e),
                 Err(e) => {
                     self.stats.dirty = true;
                     tracing::warn!("still cannot apply {}: {e:#}", entry.path);
@@ -182,7 +192,20 @@ impl Engine {
         }
         loop {
             let resp = self.api.changes(self.state.cursor()?, 0)?;
+            // Whole files only: a placeholder is there at once.
+            if self.on_demand.is_none() {
+                let (mut files, mut bytes) = (0, 0);
+                for remote in resp.entries.iter().filter(|r| !r.deleted) {
+                    let Some(path) = self.map.to_local(&remote.path) else { continue };
+                    if self.state.get(&path_key(&path))?.is_none_or(|b| b.version < remote.version) {
+                        files += 1;
+                        bytes += remote.size;
+                    }
+                }
+                self.progress.expect(files, bytes);
+            }
             for remote in &resp.entries {
+                self.progress.check()?;
                 // Entries in local paths from here on; others are not ours.
                 let Some(path) = self.map.to_local(&remote.path) else {
                     self.state.set_cursor(remote.version)?;
@@ -192,7 +215,7 @@ impl Engine {
                 let key = path_key(&entry.path);
                 match self.apply_remote(entry) {
                     Ok(()) => self.state.remove_pending(&key)?,
-                    Err(e) if crate::api::is_offline(&e) => return Err(e),
+                    Err(e) if aborts(&e) => return Err(e),
                     Err(e) => {
                         // Keep going; retry this one on the next pass.
                         self.state.put_pending(&key, entry)?;
@@ -291,6 +314,13 @@ impl Engine {
     /// Writes `remote` in full. Chunks the old local copy (`reuse`) shares
     /// with it are read from disk instead of downloaded.
     fn download(&mut self, remote: &Entry, reuse: Option<&Base>) -> anyhow::Result<()> {
+        self.progress.file(Step::Downloading, &remote.path, remote.size);
+        let result = self.download_file(remote, reuse);
+        self.progress.file_done();
+        result
+    }
+
+    fn download_file(&mut self, remote: &Entry, reuse: Option<&Base>) -> anyhow::Result<()> {
         let dest = local::abs(&self.root, &remote.path);
         let mut old: Option<(File, HashMap<&str, u64>)> = None;
         if let Some(base) = reuse
@@ -311,11 +341,14 @@ impl Engine {
                 let data = local::read_range(file, off, c.n).ok()?;
                 (blake3::hash(&data).to_hex().as_str() == c.h).then_some(data)
             });
+            let wire = if local.is_some() { 0 } else { c.n as u64 };
             let data = match local {
                 Some(d) => d,
                 None => self.api.get_chunk(&c.h)?,
             };
             out.write(&data)?;
+            self.progress.advance(c.n as u64, wire);
+            self.progress.check()?;
         }
         drop(old);
         if out.hasher.finalize().to_hex().as_str() != remote.hash {
@@ -333,6 +366,7 @@ impl Engine {
 
     /// Returns whether a commit conflicted (the caller pulls again).
     fn push(&mut self) -> anyhow::Result<bool> {
+        self.progress.begin();
         let scan = local::scan(&self.root)?;
         let bases: HashMap<String, Base> = self.state.all()?.into_iter().collect();
         // A folder that suddenly holds nothing is far more often an unplugged
@@ -348,13 +382,27 @@ impl Engine {
             tracing::debug!("skipping {path}: name not allowed");
         }
         if let Some(provider) = self.on_demand.as_mut() {
-            provider.scanned(&self.root, &scan.files, &bases);
+            provider.scanned(&self.root, &scan.files, &scan.dirs, &bases);
         }
 
         let mut conflicted = false;
         let mut seen = HashSet::new();
         let now = now_ms();
+        let (mut files, mut bytes) = (0, 0);
         for file in &scan.files {
+            let gone = || self.on_demand.is_some() && file.attributes & RECALL_ON_DATA_ACCESS != 0;
+            let send = match bases.get(&path_key(&file.path)) {
+                Some(base) => !matches(base, file),
+                None => !gone(),
+            };
+            if send && now - file.mtime >= SETTLE_MS && !self.map.excludes_local(&file.path) {
+                files += 1;
+                bytes += file.size;
+            }
+        }
+        self.progress.expect(files, bytes);
+        for file in &scan.files {
+            self.progress.check()?;
             let key = path_key(&file.path);
             if !seen.insert(key.clone()) {
                 continue;
@@ -380,17 +428,19 @@ impl Engine {
                 self.stats.dirty = true;
                 continue;
             }
-            if base.is_some_and(|b| b.size == file.size && b.lmtime == file.mtime && b.path == file.path) {
+            if base.is_some_and(|b| matches(b, file)) {
                 continue;
             }
             if now - file.mtime < SETTLE_MS {
                 self.stats.dirty = true;
                 continue;
             }
-            match self.upload(file, base) {
+            let result = self.upload(file, base);
+            self.progress.file_done();
+            match result {
                 Ok(Outcome::Conflict) => conflicted = true,
                 Ok(Outcome::Done(_)) => {}
-                Err(e) if crate::api::is_offline(&e) => return Err(e),
+                Err(e) if aborts(&e) => return Err(e),
                 Err(e) => {
                     self.stats.dirty = true;
                     self.emit(EventKind::Error, &file.path, format!("{e:#}"));
@@ -427,7 +477,12 @@ impl Engine {
     fn upload(&mut self, file: &LocalFile, base: Option<&Base>) -> anyhow::Result<Outcome> {
         let key = path_key(&file.path);
         let abs = local::abs(&self.root, &file.path);
-        let chunked = local::chunk_file(&abs)?;
+        self.progress.file(Step::Reading, &file.path, file.size);
+        let progress = self.progress.clone();
+        let chunked = local::chunk_file_with(&abs, |n| {
+            progress.advance(n, 0);
+            progress.check()
+        })?;
         if local::stat(&self.root, &file.path) != Some((file.size, file.mtime)) || chunked.size != file.size {
             self.stats.dirty = true; // Changed while we read it.
             return Ok(Outcome::Done(0));
@@ -445,18 +500,22 @@ impl Engine {
             chunked.chunks.iter().filter(|(c, _)| seen.insert(c.h.clone())).map(|(c, _)| c.h.clone()).collect()
         };
         let mut missing: HashSet<String> = self.api.missing(wanted)?.into_iter().collect();
+        self.progress.file(Step::Uploading, &file.path, file.size);
         if !missing.is_empty() {
             let mut f = File::open(&abs)?;
             for (c, off) in &chunked.chunks {
                 if !missing.remove(&c.h) {
+                    self.progress.advance(c.n as u64, 0);
                     continue;
                 }
+                self.progress.check()?;
                 let data = local::read_range(&mut f, *off, c.n)?;
                 if blake3::hash(&data).to_hex().as_str() != c.h {
                     self.stats.dirty = true;
                     bail!("{} changed while uploading", file.path);
                 }
                 self.api.put_chunk(&c.h, &data)?;
+                self.progress.advance(c.n as u64, c.n as u64);
             }
         }
 
@@ -485,6 +544,16 @@ impl Engine {
         }
         Ok(outcome)
     }
+}
+
+/// Is the local file as it was when it was last synced?
+fn matches(base: &Base, file: &LocalFile) -> bool {
+    base.size == file.size && base.lmtime == file.mtime && base.path == file.path
+}
+
+/// Does this error end the pass, rather than concern one file?
+fn aborts(e: &anyhow::Error) -> bool {
+    crate::api::is_offline(e) || is_interrupted(e)
 }
 
 fn base_of(remote: &Entry, size: u64, lmtime: i64) -> Base {
