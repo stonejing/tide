@@ -40,7 +40,7 @@ answers() { # waits for the server to answer on $1
 }
 
 main() {
-    listen= data= version= uninstall=
+    listen='' data='' version='' uninstall=''
     while [ $# -gt 0 ]; do
         case $1 in
             --listen | --data | --version)
