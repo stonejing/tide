@@ -17,17 +17,19 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     // One instance per user: two would sync the same folder at once.
+    // (A preview syncs nothing.)
     let _instance = match single_instance() {
-        Some(lock) => lock,
+        Some(lock) => Some(lock),
+        None if tide_desktop::is_preview() => None,
         None => return std::process::ExitCode::SUCCESS,
     };
     let code = platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<tide_desktop::App>()),
+        platform::AppSource::Rust(platform::Root::of::<tide_desktop::App>().tokens(tide_desktop::tokens())),
         platform::AppOptions {
             title: "Tide".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.stonejing.tide".to_owned(),
-            size: (460, 620),
+            size: (980, 680),
             ..Default::default()
         },
     );

@@ -61,6 +61,9 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Option<Config> {
+        if crate::preview::on() {
+            return crate::preview::config();
+        }
         let text = std::fs::read_to_string(path()).ok()?;
         let mut c: Config = serde_json::from_str(&text).ok()?;
         if c.folders.is_empty() && !c.folder.is_empty() {
@@ -70,6 +73,9 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if crate::preview::on() {
+            return Ok(());
+        }
         let p = path();
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;

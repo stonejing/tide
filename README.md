@@ -60,9 +60,11 @@ cargo run --release -p tide-cli -- --server https://你的域名 --token-file to
 
 加 `--once` 只同步一轮就退出。桌面客户端在 `desktop/` 下，用 `cargo run --release --manifest-path desktop/Cargo.toml` 启动；`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。
 
+改界面时用预览模式：调试版设了环境变量 `TIDE_PREVIEW`（比如 `overview,dark`，取值见 `desktop/src/preview.rs`）就只显示假数据，不读写设置、不联网，也不碰 Windows 的同步根。不要用“换一个 `%APPDATA%`”的办法试运行：启动时会注销设置里没有的同步根，正在用的那些也会被注销。
+
 ### 多个同步文件夹
 
-桌面端第一次连接和设置页里“添加文件夹…”时，都可以浏览服务器上的目录，选一个同步到本机的某个位置（不填就是整个服务器；命令行用 `--remote 目录名`）。可以添加多个文件夹；对应整个服务器的那个会跳过其他文件夹对应的目录，同一份文件不会在本机同步两遍。OneDrive 管理的文件夹（比如被 OneDrive 接管的“文档”）也能添加：Windows 不允许同步根嵌套，这类文件夹完整同步，不做按需下载。
+桌面端第一次连接和点侧边栏的“+”添加文件夹时，都可以浏览服务器上的目录，选一个同步到本机的某个位置（不填就是整个服务器；命令行用 `--remote 目录名`）。可以添加多个文件夹；对应整个服务器的那个会跳过其他文件夹对应的目录，同一份文件不会在本机同步两遍。OneDrive 管理的文件夹（比如被 OneDrive 接管的“文档”）也能添加：Windows 不允许同步根嵌套，这类文件夹完整同步，不做按需下载。
 
 ### 按需下载（Windows，和 OneDrive 一样）
 

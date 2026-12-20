@@ -1,34 +1,38 @@
-//! Tide's desktop client: a window to connect a folder to a tide server and
-//! watch it sync, and a tray icon that keeps syncing after the window
+//! Tide's desktop client: a window to connect folders to a tide server and
+//! watch them sync, and a tray icon that keeps syncing after the window
 //! closes. The sync itself runs on `tide_sync`'s background threads; the UI
-//! reads its snapshot twice a second.
+//! reads its snapshots twice a second.
+//!
+//! This file holds the sync services and the app's state ([`Ctx`]); the
+//! window's content is in `pages`, made of the pieces in `ui`.
 
 mod config;
+mod pages;
+mod preview;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nsh_base::theme;
-use nsh_core::desktop::{QuitMode, WindowAttributes};
+use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
     MenuItem, current_window, launch_at_login, quit, set_launch_at_login, set_quit_mode, set_tray, tray, window,
 };
-use nsh_core::element::input;
+use nsh_core::element::{Owner, Tokens};
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
-use tide_sync::api::{Api, ServerDir};
-use tide_sync::runner::{default_state_path, device_name};
 use tide_proto::path_key;
-use tide_sync::runner::Snapshot;
-use tide_sync::{EventKind, Mapping, Phase, Settings, SyncHandle};
+use tide_sync::api::Api;
+use tide_sync::runner::{default_state_path, device_name};
+use tide_sync::{EventKind, Mapping, Phase, Settings, Snapshot, SyncHandle};
 
 pub use config::Config;
 
 /// One synced folder's running service. Their calls are thread-safe and cheap.
 struct Running {
-    /// The folder's name, prefixed to its activity when there are several.
-    name: String,
+    /// The local folder, as in the settings.
+    local: String,
     handle: SyncHandle,
 }
 
@@ -66,7 +70,10 @@ fn open_folder(local: String) {
 
 /// Starts syncing every configured folder. Each one syncs with its server
 /// directory, leaving out the directories other folders here sync.
-fn start_sync(cfg: &Config) -> anyhow_like::Result<()> {
+fn start_sync(cfg: &Config) -> Result<(), String> {
+    if preview::on() {
+        return Ok(());
+    }
     stop_sync();
     let folders: Vec<(PathBuf, &config::Folder)> = cfg
         .folders
@@ -107,7 +114,7 @@ fn start_sync(cfg: &Config) -> anyhow_like::Result<()> {
                 if cfg.paused {
                     h.set_paused(true);
                 }
-                running.push(Running { name: folder_name(&f.local), handle: h });
+                running.push(Running { local: f.local.clone(), handle: h });
             }
             Err(e) => problems.push(format!("{}：{e:#}", f.local)),
         }
@@ -141,46 +148,16 @@ fn with_sync(f: impl Fn(&SyncHandle)) {
     }
 }
 
-/// All folders' state as one: the most pressing phase, their files and
-/// activity together.
-fn snapshot() -> Option<Snapshot> {
+/// What one folder's service reports.
+#[derive(Clone)]
+struct FolderState {
+    local: String,
+    snap: Snapshot,
+}
+
+fn states() -> Vec<FolderState> {
     let running = SYNC.lock().unwrap();
-    if running.is_empty() {
-        return None;
-    }
-    let many = running.len() > 1;
-    let rank = |p: &Phase| match p {
-        Phase::Error(_) => 5,
-        Phase::Offline(_) => 4,
-        Phase::Syncing => 3,
-        Phase::Starting => 2,
-        Phase::Paused => 1,
-        Phase::Idle => 0,
-    };
-    let mut all = Snapshot { phase: Phase::Idle, last_sync: None, synced_files: 0, recent: Default::default() };
-    let mut events = Vec::new();
-    for r in running.iter() {
-        let s = r.handle.snapshot();
-        if rank(&s.phase) > rank(&all.phase) {
-            all.phase = match s.phase {
-                Phase::Error(m) if many => Phase::Error(format!("{}：{m}", r.name)),
-                Phase::Offline(m) if many => Phase::Offline(format!("{}：{m}", r.name)),
-                p => p,
-            };
-        }
-        all.synced_files += s.synced_files;
-        all.last_sync = all.last_sync.max(s.last_sync);
-        events.extend(s.recent.into_iter().map(|mut e| {
-            if many {
-                e.path = format!("{}/{}", r.name, e.path);
-            }
-            e
-        }));
-    }
-    events.sort_by_key(|e| std::cmp::Reverse(e.at));
-    events.truncate(50);
-    all.recent = events.into();
-    Some(all)
+    running.iter().map(|r| FolderState { local: r.local.clone(), snap: r.handle.snapshot() }).collect()
 }
 
 /// Files on demand: each folder as a Windows sync root (placeholders,
@@ -236,6 +213,9 @@ mod cloud {
     /// Unregisters Tide's sync roots except those of `keep` (as registered
     /// now), and their navigation pane entries.
     pub fn prune(keep: Vec<PathBuf>) {
+        if crate::preview::on() {
+            return;
+        }
         for (root, folder) in tide_cloud::tide_roots() {
             if keep.iter().any(|k| same(k, &folder)) && root.is_for(&folder) {
                 continue;
@@ -292,44 +272,103 @@ mod cloud {
     pub fn stop() {}
 }
 
-mod anyhow_like {
-    pub type Result<T> = std::result::Result<T, String>;
+/// A folder's state, or all of them together, without the error's text.
+/// Ordered by how pressing it is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+enum Status {
+    Idle,
+    Paused,
+    #[default]
+    Starting,
+    Syncing,
+    Offline,
+    Error,
+}
+
+impl Status {
+    fn of(phase: &Phase) -> Status {
+        match phase {
+            Phase::Starting => Status::Starting,
+            Phase::Syncing => Status::Syncing,
+            Phase::Idle => Status::Idle,
+            Phase::Paused => Status::Paused,
+            Phase::Offline(_) => Status::Offline,
+            Phase::Error(_) => Status::Error,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Status::Starting => "启动中",
+            Status::Syncing => "正在同步",
+            Status::Idle => "已同步",
+            Status::Paused => "已暂停",
+            Status::Offline => "连不上服务器",
+            Status::Error => "同步出错",
+        }
+    }
+}
+
+/// What a folder's row and page show of its state.
+#[derive(Clone, PartialEq, Default)]
+struct Info {
+    local: String,
+    status: Status,
+    /// What went wrong, "" when nothing did.
+    problem: String,
+    files: u64,
+    last: String,
+}
+
+/// The kinds the activity page filters by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Up,
+    Down,
+    Deleted,
+    Attention,
+    Other,
 }
 
 /// One line of the activity list.
 #[derive(Clone, PartialEq)]
 struct Row {
     key: String,
+    /// The local folder it is in.
+    local: String,
+    group: Group,
     verb: &'static str,
     path: String,
     detail: String,
     time: String,
-    bad: bool,
+    at: i64,
 }
 
-fn verb(kind: &EventKind) -> &'static str {
+fn verb(kind: &EventKind) -> (&'static str, Group) {
     match kind {
-        EventKind::Uploaded => "上传",
-        EventKind::Downloaded => "下载",
-        EventKind::DeletedLocal => "已删除（本机）",
-        EventKind::DeletedRemote => "已删除（服务器）",
-        EventKind::Conflict => "冲突",
-        EventKind::Skipped => "跳过",
-        EventKind::Synced => "已同步",
-        EventKind::Error => "错误",
+        EventKind::Uploaded => ("已上传", Group::Up),
+        EventKind::Downloaded => ("已下载", Group::Down),
+        EventKind::DeletedLocal => ("已从本机删除", Group::Deleted),
+        EventKind::DeletedRemote => ("已从服务器删除", Group::Deleted),
+        EventKind::Conflict => ("有冲突，两份都已保留", Group::Attention),
+        EventKind::Skipped => ("已跳过", Group::Other),
+        EventKind::Synced => ("已同步", Group::Other),
+        EventKind::Error => ("出错", Group::Attention),
     }
 }
 
-fn clock(ms: i64) -> String {
+fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    let ago = (now - ms) / 1000;
-    match ago {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn clock(ms: i64) -> String {
+    match (now_ms() - ms) / 1000 {
         i64::MIN..=4 => "刚刚".into(),
-        5..=59 => format!("{ago} 秒前"),
-        60..=3599 => format!("{} 分钟前", ago / 60),
-        3600..=86399 => format!("{} 小时前", ago / 3600),
-        _ => format!("{} 天前", ago / 86400),
+        ago @ 5..=59 => format!("{ago} 秒前"),
+        ago @ 60..=3599 => format!("{} 分钟前", ago / 60),
+        ago @ 3600..=86399 => format!("{} 小时前", ago / 3600),
+        ago => format!("{} 天前", ago / 86400),
     }
 }
 
@@ -341,977 +380,481 @@ fn put<T: Clone + PartialEq + 'static>(s: Signal<T>, v: T) {
     }
 }
 
+/// What the right side of the window shows.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Page {
+    Overview,
+    Activity,
+    /// One synced folder, by its local path.
+    Folder(String),
+    Add,
+    Settings,
+}
+
+/// The app's state and what the pages do to it. Its signals belong to the
+/// app's root, as do the tasks its methods start: they run to their end
+/// whatever page shows by then.
+#[derive(Clone, Copy)]
+struct Ctx {
+    root: Owner,
+    /// The settings in effect; the form fields below may differ.
+    saved: Signal<Config>,
+    configured: Signal<bool>,
+    page: Signal<Page>,
+    // Form fields.
+    server: Signal<String>,
+    token: Signal<String>,
+    on_demand: Signal<bool>,
+    /// The folder being added (or made at setup): local, server directory.
+    local: Signal<String>,
+    remote: Signal<String>,
+    error: Signal<String>,
+    busy: Signal<bool>,
+    to_tray: Signal<bool>,
+    autostart: Signal<bool>,
+    paused: Signal<bool>,
+    // Status, refreshed from the sync services.
+    total: Signal<Info>,
+    infos: Signal<Vec<Info>>,
+    rows: Signal<Vec<Row>>,
+}
+
+impl Ctx {
+    fn new() -> Ctx {
+        let saved = Config::load().unwrap_or_default();
+        Ctx {
+            root: Owner::current(),
+            configured: signal(saved.complete()),
+            page: signal(if preview::on() { preview::page() } else { Page::Overview }),
+            server: signal(if saved.server.is_empty() { "https://".to_string() } else { saved.server.clone() }),
+            token: signal(saved.token.clone()),
+            on_demand: signal(saved.on_demand),
+            local: signal(saved.folders.first().map(|f| f.local.clone()).unwrap_or_default()),
+            remote: signal(saved.folders.first().map(|f| f.remote.clone()).unwrap_or_default()),
+            error: signal(String::new()),
+            busy: signal(false),
+            to_tray: signal(saved.minimize_to_tray),
+            autostart: signal(false),
+            paused: signal(saved.paused),
+            total: signal(Info { last: "还没有".into(), ..Info::default() }),
+            infos: signal(Vec::new()),
+            rows: signal(Vec::new()),
+            saved: signal(saved),
+        }
+    }
+
+    fn folders(&self) -> Vec<config::Folder> {
+        self.saved.get().folders
+    }
+
+    /// The settings form differs from what is in effect.
+    fn dirty(&self) -> bool {
+        let c = self.saved.get();
+        self.server.get().trim().trim_end_matches('/') != c.server
+            || self.token.get().trim() != c.token
+            || self.on_demand.get() != c.on_demand
+    }
+
+    /// Puts what is in effect back in the form.
+    fn reset_form(&self) {
+        let c = self.saved.get_untracked();
+        put(self.server, c.server);
+        put(self.token, c.token);
+        put(self.on_demand, c.on_demand);
+        put(self.error, String::new());
+    }
+
+    fn go(&self, page: Page) {
+        if self.page.get_untracked() == page {
+            return;
+        }
+        // Leaving a page drops what was typed there and not saved.
+        self.reset_form();
+        if page == Page::Add {
+            self.local.set(String::new());
+            self.remote.set(String::new());
+        }
+        self.page.set(page);
+    }
+
+    /// Reads the sync services' state into the signals.
+    fn refresh(&self) {
+        if !self.configured.get_untracked() {
+            return;
+        }
+        let states = if preview::on() {
+            preview::states(&self.saved.get_untracked().folders, self.paused.get_untracked())
+        } else {
+            states()
+        };
+        let many = states.len() > 1;
+        let problems = PROBLEMS.lock().unwrap().clone();
+        let mut total = Info::default();
+        let mut infos = Vec::new();
+        let mut rows = Vec::new();
+        let mut last = None;
+        total.status = if states.is_empty() { Status::Error } else { Status::Idle };
+        for s in &states {
+            let status = Status::of(&s.snap.phase);
+            let problem = match &s.snap.phase {
+                Phase::Error(m) | Phase::Offline(m) => m.clone(),
+                _ => String::new(),
+            };
+            if status > total.status {
+                total.status = status;
+                total.problem = if many && !problem.is_empty() {
+                    format!("{}：{problem}", folder_name(&s.local))
+                } else {
+                    problem.clone()
+                };
+            }
+            total.files += s.snap.synced_files;
+            last = last.max(s.snap.last_sync);
+            let when = |t: Option<i64>| t.map(clock).unwrap_or_else(|| "还没有".into());
+            infos.push(Info {
+                local: s.local.clone(),
+                status,
+                problem,
+                files: s.snap.synced_files,
+                last: when(s.snap.last_sync),
+            });
+            rows.extend(s.snap.recent.iter().map(|e| {
+                let (verb, group) = verb(&e.kind);
+                Row {
+                    key: format!("{}-{:?}-{}-{}", e.at, e.kind, s.local, e.path),
+                    local: s.local.clone(),
+                    group,
+                    verb,
+                    path: e.path.clone(),
+                    detail: e.detail.clone(),
+                    time: clock(e.at),
+                    at: e.at,
+                }
+            }));
+        }
+        // Folders that did not start have no service to report it.
+        for f in self.saved.get_untracked().folders {
+            if !states.iter().any(|s| s.local == f.local) {
+                infos.push(Info {
+                    local: f.local,
+                    status: Status::Error,
+                    problem: "没有启动，到“概览”看原因".into(),
+                    files: 0,
+                    last: "还没有".into(),
+                });
+            }
+        }
+        if !problems.is_empty() {
+            if states.len() < infos.len() {
+                total.status = Status::Error;
+            }
+            total.problem = if total.problem.is_empty() { problems } else { format!("{}\n{problems}", total.problem) };
+        }
+        total.last = last.map(clock).unwrap_or_else(|| "还没有".into());
+        rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+        put(self.total, total);
+        put(self.infos, infos);
+        put(self.rows, rows);
+    }
+
+    /// Changes and saves a setting that needs no restart of the sync.
+    fn tweak(&self, change: impl FnOnce(&mut Config)) {
+        let mut c = self.saved.get_untracked();
+        change(&mut c);
+        if let Err(e) = c.save() {
+            self.error.set(format!("保存设置失败：{e}"));
+        }
+        self.saved.set(c);
+    }
+
+    fn toggle_pause(&self) {
+        let p = !self.paused.get_untracked();
+        self.paused.set(p);
+        with_sync(|h| h.set_paused(p));
+        self.tweak(|c| c.paused = p);
+    }
+
+    /// Syncs now; when no folder could start, tries to start them again.
+    fn sync_now(&self) {
+        if states().is_empty() && self.configured.get_untracked() {
+            // What failed is in PROBLEMS, which the overview shows.
+            let _ = start_sync(&self.saved.get_untracked());
+        }
+        with_sync(|h| h.sync_now());
+    }
+
+    fn toggle_tray(&self) {
+        let v = !self.to_tray.get_untracked();
+        self.to_tray.set(v);
+        self.tweak(|c| c.minimize_to_tray = v);
+    }
+
+    fn toggle_autostart(&self) {
+        let (this, want) = (*self, !self.autostart.get_untracked());
+        if preview::on() {
+            return this.autostart.set(want);
+        }
+        self.root.run(|| {
+            spawn(async move {
+                match set_launch_at_login(want).await {
+                    Ok(()) => this.autostart.set(want),
+                    Err(e) => this.error.set(format!("开机启动设置失败：{e:?}")),
+                }
+            })
+        });
+    }
+
+    /// Checks `cfg` (also against the server), saves it, restarts the sync
+    /// with it and shows `then`.
+    fn commit(&self, mut cfg: Config, then: Page) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let fail = |e: &str| self.error.set(e.into());
+        cfg.server = cfg.server.trim().trim_end_matches('/').to_string();
+        cfg.token = cfg.token.trim().to_string();
+        if !cfg.server.starts_with("http://") && !cfg.server.starts_with("https://") {
+            return fail("服务器地址要以 https:// 开头");
+        }
+        if cfg.token.is_empty() {
+            return fail("请填写访问令牌");
+        }
+        if !preview::on() && let Err(e) = config::check(&cfg.folders) {
+            return fail(&e);
+        }
+        self.error.set(String::new());
+        self.busy.set(true);
+        let this = *self;
+        let work = async move {
+            let probe = cfg.clone();
+            let checked = if preview::on() {
+                Ok(())
+            } else {
+                blocking(move || {
+                    Api::new(&probe.server, &probe.token).ping().map(|_| ()).map_err(|e| format!("连接失败：{e:#}"))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            };
+            this.busy.set(false);
+            // These may have been switched while the server answered.
+            let now = this.saved.get_untracked();
+            cfg.minimize_to_tray = now.minimize_to_tray;
+            cfg.paused = now.paused;
+            if let Err(e) = checked.and_then(|()| cfg.save().map_err(|e| format!("保存设置失败：{e}"))) {
+                return this.error.set(e);
+            }
+            this.saved.set(cfg.clone());
+            this.reset_form();
+            if let Err(e) = start_sync(&cfg) {
+                return this.error.set(e);
+            }
+            this.configured.set(true);
+            this.refresh();
+            this.page.set(then);
+        };
+        self.root.run(|| spawn(work));
+    }
+
+    /// First run: connects and syncs the one folder of the form.
+    fn connect(&self) {
+        let local = self.local.get_untracked().trim().to_string();
+        let remote = match config::clean_remote(&self.remote.get_untracked()) {
+            Ok(r) => r,
+            Err(e) => return self.error.set(e),
+        };
+        if let Err(e) = config::ensure_local(&local) {
+            return self.error.set(e);
+        }
+        let cfg = Config {
+            server: self.server.get_untracked(),
+            token: self.token.get_untracked(),
+            folders: vec![config::Folder { local, remote }],
+            ..self.saved.get_untracked()
+        };
+        self.saved.update(|c| c.paused = false);
+        self.paused.set(false);
+        self.commit(cfg, Page::Overview);
+    }
+
+    fn save_settings(&self) {
+        let cfg = Config {
+            server: self.server.get_untracked(),
+            token: self.token.get_untracked(),
+            on_demand: self.on_demand.get_untracked(),
+            ..self.saved.get_untracked()
+        };
+        self.commit(cfg, Page::Settings);
+    }
+
+    fn add_folder(&self) {
+        let remote = match config::clean_remote(&self.remote.get_untracked()) {
+            Ok(r) => r,
+            Err(e) => return self.error.set(e),
+        };
+        let local = self.local.get_untracked().trim().to_string();
+        if local.is_empty() {
+            return self.error.set("请选择本机的文件夹".into());
+        }
+        let mut cfg = self.saved.get_untracked();
+        if let Some(f) = cfg.folders.iter().find(|f| config::nested(&f.local, &local)) {
+            return self.error.set(format!("{local} 和已在同步的 {} 互相包含", f.local));
+        }
+        if let Some(f) = cfg.folders.iter().find(|f| f.remote.to_lowercase() == remote.to_lowercase()) {
+            return self.error.set(format!("{} 已经同步到 {} 了", server_side(&remote), f.local));
+        }
+        if let Err(e) = config::ensure_local(&local) {
+            return self.error.set(e);
+        }
+        cfg.folders.push(config::Folder { local: local.clone(), remote });
+        self.commit(cfg, Page::Folder(local));
+    }
+
+    fn remove_folder(&self, local: &str) {
+        let mut cfg = self.saved.get_untracked();
+        cfg.folders.retain(|f| f.local != local);
+        self.commit(cfg, Page::Overview);
+    }
+
+    /// Unlinks this computer: stops syncing and forgets the token. With
+    /// files on demand, Windows removes the placeholders (downloaded files
+    /// stay); everything remains on the server.
+    fn disconnect(&self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        stop_sync();
+        cloud::stop();
+        PROBLEMS.lock().unwrap().clear();
+        self.tweak(|c| c.token.clear());
+        self.reset_form();
+        let main = self.saved.get_untracked().folders.into_iter().next();
+        self.local.set(main.as_ref().map(|f| f.local.clone()).unwrap_or_default());
+        self.remote.set(main.map(|f| f.remote).unwrap_or_default());
+        self.configured.set(false);
+        self.page.set(Page::Overview);
+    }
+
+    /// Asks for the local folder. One being added goes to a server
+    /// directory of its name unless one was chosen.
+    fn pick_local(&self) {
+        let this = *self;
+        self.root.run(|| {
+            spawn(async move {
+                if let Ok(Some(paths)) = pick_paths(OpenDialog::folders().title("选择本机的文件夹")).await
+                    && let Some(p) = paths.first()
+                {
+                    let local = p.display().to_string();
+                    if this.configured.get_untracked() && this.remote.get_untracked().trim().is_empty() {
+                        this.remote.set(config::remote_for(&local, &this.saved.get_untracked().folders));
+                    }
+                    this.local.set(local);
+                }
+            })
+        });
+    }
+
+    fn open_web(&self) {
+        let s = self.saved.get_untracked().server;
+        self.root.run(|| {
+            spawn(async move {
+                let _ = open_url(s).await;
+            })
+        });
+    }
+}
+
+/// A server directory as shown: `服务器 /文档`.
+fn server_side(remote: &str) -> String {
+    if remote.is_empty() { "整个服务器".to_string() } else { format!("服务器 /{remote}") }
+}
+
+/// Started to look at the UI with made-up data (`preview`).
+pub fn is_preview() -> bool {
+    preview::on()
+}
+
+/// The app's colors (`assets/theme.json`), for the window's root.
+pub fn tokens() -> Tokens {
+    nsh_base::Theme::from_json(include_str!("../assets/theme.json")).unwrap_or_default().into_tokens()
+}
+
 /// The application's root: the window (opened and closed by `open`) and the
 /// tray icon.
 #[component]
 pub fn App() -> impl IntoElement {
-    let saved = Config::load().unwrap_or_default();
-    let configured = signal(saved.complete());
+    let cx = Ctx::new();
     let open = signal(true);
-
-    // Form fields.
-    let server = signal(if saved.server.is_empty() { "https://".to_string() } else { saved.server.clone() });
-    let token = signal(saved.token.clone());
-    // The setup screen's folder; once set up, `folders` lists them all.
-    let folder = signal(saved.folders.first().map(|f| f.local.clone()).unwrap_or_default());
-    // With `folder`: the server directory, at setup and when adding a folder.
-    let remote = signal(saved.folders.first().map(|f| f.remote.clone()).unwrap_or_default());
-    let folders = signal(saved.folders.clone());
-    // Settings: the add-a-folder panel is open.
-    let adding = signal(false);
-    let form_error = signal(String::new());
-    let busy = signal(false);
-    let on_demand = signal(saved.on_demand);
-    let to_tray = signal(saved.minimize_to_tray);
-    let autostart = signal(false);
-    spawn(async move { autostart.set(launch_at_login().await) });
-    // 0: status, 1: settings (once configured).
-    let page = signal(0u8);
-
-    // Status, refreshed from the sync service.
-    let phase = signal(String::from("启动中"));
-    let phase_tone = signal(0u8); // 0 neutral, 1 good, 2 busy, 3 bad
-    let detail = signal(String::new());
-    let files = signal(0u64);
-    let last = signal(String::from("还没有"));
-    let paused = signal(saved.paused);
-    let rows = signal(Vec::<Row>::new());
-
-    if saved.complete() {
-        if let Err(e) = start_sync(&saved) {
-            configured.set(false);
-            form_error.set(e);
-        }
+    if preview::has("dark") {
+        set_color_scheme(Appearance::Dark);
+    } else if preview::has("light") {
+        set_color_scheme(Appearance::Light);
     }
+    spawn(async move { cx.autostart.set(launch_at_login().await) });
 
-    set_interval(Duration::from_millis(500), move || {
-        let Some(snap) = snapshot() else { return };
-        let (label, tone, more) = match &snap.phase {
-            Phase::Starting => ("启动中", 0, String::new()),
-            Phase::Syncing => ("正在同步", 2, String::new()),
-            Phase::Idle => ("已同步", 1, String::new()),
-            Phase::Paused => ("已暂停", 0, String::new()),
-            Phase::Offline(m) => ("连不上服务器", 3, m.clone()),
-            Phase::Error(m) => ("同步出错", 3, m.clone()),
-        };
-        put(phase, label.to_string());
-        put(phase_tone, tone);
-        let more = if more.is_empty() { PROBLEMS.lock().unwrap().clone() } else { more };
-        put(detail, more);
-        put(files, snap.synced_files);
-        put(last, snap.last_sync.map(clock).unwrap_or_else(|| "还没有".into()));
-        let list: Vec<Row> = snap
-            .recent
-            .iter()
-            .take(30)
-            .map(|e| Row {
-                key: format!("{}-{:?}-{}", e.at, e.kind, e.path),
-                verb: verb(&e.kind),
-                path: e.path.clone(),
-                detail: e.detail.clone(),
-                time: clock(e.at),
-                bad: matches!(e.kind, EventKind::Error | EventKind::Conflict),
-            })
-            .collect();
-        put(rows, list);
-    });
+    // A folder that cannot start (its drive is missing, say) is reported on
+    // the overview; the settings stay as they are.
+    if cx.configured.get_untracked() {
+        let _ = start_sync(&cx.saved.get_untracked());
+    }
+    cx.refresh();
+    set_interval(Duration::from_millis(500), move || cx.refresh());
 
-    // Closing the window keeps the app (and the sync) running in the tray.
-    set_quit_mode(QuitMode::Explicit);
-    let toggle_pause = move || {
-        let p = !paused.get_untracked();
-        paused.set(p);
-        with_sync(|h| h.set_paused(p));
-        if let Some(mut c) = Config::load() {
-            c.paused = p;
-            let _ = c.save();
-        }
-    };
-    set_tray(
-        tray()
-            .tooltip("Tide 同步盘")
-            .on_click(move |_| open.set(true))
-            .menu([
-                MenuItem::new("打开 Tide").on_select(move || open.set(true)),
-                MenuItem::new("立即同步").on_select(|| with_sync(|h| h.sync_now())),
-                MenuItem::new("暂停 / 继续").on_select(toggle_pause),
-                MenuItem::separator(),
-                MenuItem::new("退出").on_select(|| {
-                    stop_sync();
-                    quit();
-                }),
-            ]),
-    );
-
-    // Connects (first run) or applies the settings page. Changing the
-    // server, token, folder or on-demand mode checks the server and restarts
-    // the sync; the rest is just saved.
-    let apply = move || {
-        if busy.get_untracked() {
-            return;
-        }
-        let old = Config::load().unwrap_or_default();
-        let first = !configured.get_untracked();
-        let cfg = Config {
-            server: server.get_untracked().trim().trim_end_matches('/').to_string(),
-            token: token.get_untracked().trim().to_string(),
-            folders: if first {
-                let r = match config::clean_remote(&remote.get_untracked()) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        form_error.set(e);
-                        return;
-                    }
-                };
-                vec![config::Folder { local: folder.get_untracked().trim().to_string(), remote: r }]
-            } else {
-                folders.get_untracked()
-            },
-            paused: if first { false } else { old.paused },
-            on_demand: on_demand.get_untracked(),
-            minimize_to_tray: to_tray.get_untracked(),
-            ..Config::default()
-        };
-        if !cfg.server.starts_with("http://") && !cfg.server.starts_with("https://") {
-            form_error.set("服务器地址要以 https:// 开头".into());
-            return;
-        }
-        if cfg.token.is_empty() {
-            form_error.set("请填写访问令牌".into());
-            return;
-        }
-        if first && let Err(e) = config::ensure_local(&cfg.folders[0].local) {
-            form_error.set(e);
-            return;
-        }
-        if let Err(e) = config::check(&cfg.folders) {
-            form_error.set(e);
-            return;
-        }
-        form_error.set(String::new());
-        let restart = first
-            || cfg.server != old.server
-            || cfg.token != old.token
-            || cfg.folders != old.folders
-            || cfg.on_demand != old.on_demand;
-        if !restart {
-            if let Err(e) = cfg.save() {
-                form_error.set(format!("保存设置失败：{e}"));
-                return;
-            }
-            page.set(0);
-            return;
-        }
-        busy.set(true);
-        spawn(async move {
-            let probe = cfg.clone();
-            let checked = blocking(move || Api::new(&probe.server, &probe.token).ping().map_err(|e| format!("{e:#}")))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            busy.set(false);
-            if let Err(e) = checked {
-                form_error.set(format!("连接失败：{e}"));
-                return;
-            }
-            if let Err(e) = cfg.save() {
-                form_error.set(format!("保存设置失败：{e}"));
-                return;
-            }
-            match start_sync(&cfg) {
-                Ok(()) => {
-                    folders.set(cfg.folders.clone());
-                    paused.set(cfg.paused);
-                    configured.set(true);
-                    adding.set(false);
-                    page.set(0);
-                }
-                Err(e) => form_error.set(e),
-            }
-        });
-    };
-
-    let toggle_autostart = move || {
-        let want = !autostart.get_untracked();
-        spawn(async move {
-            match set_launch_at_login(want).await {
-                Ok(()) => autostart.set(want),
-                Err(e) => form_error.set(format!("开机启动设置失败：{e:?}")),
-            }
-        });
-    };
-
-    // Unlinks this computer: stops syncing and forgets the token. With files
-    // on demand, Windows removes the placeholders (downloaded files stay);
-    // everything remains on the server.
-    let disconnect = move || {
-        stop_sync();
-        cloud::stop();
-        if let Some(mut c) = Config::load() {
-            c.token.clear();
-            let _ = c.save();
-        }
-        token.set(String::new());
-        let main = folders.get_untracked().first().cloned().unwrap_or(config::Folder { local: String::new(), remote: String::new() });
-        folder.set(main.local);
-        remote.set(main.remote);
-        adding.set(false);
-        form_error.set(String::new());
-        page.set(0);
-        configured.set(false);
-    };
-
-    // The local folder, at setup or when adding one. A folder added in the
-    // settings goes to a server directory of its name unless one was chosen.
-    let pick_folder = move || {
-        spawn(async move {
-            if let Ok(Some(paths)) = pick_paths(OpenDialog::folders().title("选择本机的文件夹")).await
-                && let Some(p) = paths.first()
-            {
-                let local = p.display().to_string();
-                if adding.get_untracked() && remote.get_untracked().trim().is_empty() {
-                    remote.set(config::remote_for(&local, &folders.get_untracked()));
-                }
-                folder.set(local);
-            }
-        });
-    };
-
-    // Settings: opens the add-a-folder panel.
-    let add_folder = move || {
-        folder.set(String::new());
-        remote.set(String::new());
-        form_error.set(String::new());
-        adding.set(true);
-    };
-    let confirm_add = move || {
-        let r = match config::clean_remote(&remote.get_untracked()) {
-            Ok(r) => r,
-            Err(e) => {
-                form_error.set(e);
-                return;
-            }
-        };
-        let local = folder.get_untracked().trim().to_string();
-        if local.is_empty() {
-            form_error.set("请选择下载到本机的位置".into());
-            return;
-        }
-        let mut list = folders.get_untracked();
-        if let Some(f) = list.iter().find(|f| config::nested(&f.local, &local)) {
-            form_error.set(format!("{local} 和已在同步的 {} 互相包含", f.local));
-            return;
-        }
-        if let Some(f) = list.iter().find(|f| f.remote.to_lowercase() == r.to_lowercase()) {
-            let at = if r.is_empty() { "整个服务器".to_string() } else { format!("/{r}") };
-            form_error.set(format!("服务器上的 {at} 已经同步到 {} 了", f.local));
-            return;
-        }
-        if let Err(e) = config::ensure_local(&local) {
-            form_error.set(e);
-            return;
-        }
-        list.push(config::Folder { local, remote: r });
-        folders.set(list);
-        form_error.set(String::new());
-        // Takes effect now, with the rest of the page. The panel stays open
-        // until that is done: closing it would end the task `apply` starts
-        // (a task belongs to the part of the view that spawned it).
-        apply();
-    };
+    if !preview::on() {
+        // Closing the window keeps the app (and the sync) running in the tray.
+        set_quit_mode(QuitMode::Explicit);
+        set_tray(
+            tray()
+                .tooltip("Tide 同步盘")
+                .on_click(move |_| open.set(true))
+                .menu([
+                    MenuItem::new("打开 Tide").on_select(move || open.set(true)),
+                    MenuItem::new("立即同步").on_select(move || cx.sync_now()),
+                    MenuItem::new("暂停 / 继续").on_select(move || cx.toggle_pause()),
+                    MenuItem::separator(),
+                    MenuItem::new("退出").on_select(|| {
+                        stop_sync();
+                        quit();
+                    }),
+                ]),
+        );
+    }
 
     let mut attrs = WindowAttributes::default();
     attrs.close_on_press = Some(false);
+    attrs.min_size = Some(Some(size(px(760.0), px(520.0))));
+    // The sidebar and the page reach the window's top edge; the system's
+    // buttons stay in the page's corner.
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(pages::BAR));
+    attrs.title_bar = Some(bar);
 
     window()
-        .id("main")
+        // Not the "main" of versions before 0.3, whose remembered size was
+        // that of a narrow one-column window.
+        .id("workspace")
         .title("Tide")
-        .default_size(size(px(460.0), px(620.0)))
-        .restore_bounds(true)
+        .default_size(size(px(980.0), px(680.0)))
+        .restore_bounds(!preview::on())
         .attributes(attrs)
         .open(move || open.get())
-        .on_close_press(move |_| open.set(false))
+        .on_close_press(move |_| {
+            open.set(false);
+            if preview::on() {
+                quit();
+            }
+        })
         .on_open_change(move |e| open.set(e.open))
         .content(move || {
             // Minimizing hides the window to the tray (its icon brings it back).
             current_window().on_mode_change(move |_, minimized| {
-                if minimized && to_tray.get_untracked() {
+                if minimized && cx.to_tray.get_untracked() && !preview::on() {
                     open.set(false);
                 }
             });
-            view()
-                .flex_1()
-                .bg(move || theme().background)
-                .text_color(move || theme().foreground)
-                .child(
-                    when(move || configured.get() && page.get() == 1, move || {
-                        let fields = Fields { server, token, folders, folder, remote, adding, on_demand, to_tray, autostart, error: form_error, busy };
-                        settings_screen(fields, apply, add_folder, confirm_add, pick_folder, toggle_autostart, disconnect, move || {
-                            // Back without saving: show what is in effect.
-                            let c = Config::load().unwrap_or_default();
-                            server.set(c.server);
-                            token.set(c.token);
-                            folders.set(c.folders);
-                            on_demand.set(c.on_demand);
-                            to_tray.set(c.minimize_to_tray);
-                            adding.set(false);
-                            form_error.set(String::new());
-                            page.set(0);
-                        })
-                    })
-                    .otherwise(move || {
-                        when(move || configured.get(), move || {
-                            status_screen(phase, phase_tone, detail, files, last, paused, rows, folders, server, toggle_pause, move || {
-                                page.set(1)
-                            })
-                        })
-                        .otherwise(move || setup_screen(server, token, folder, remote, form_error, busy, apply, pick_folder))
-                    }),
-                )
+            pages::shell(cx)
         })
-}
-
-// ---- pieces ----
-
-fn button(label: impl IntoReactive<SharedString>, primary: bool, on_press: impl Fn() + 'static) -> impl IntoElement {
-    view()
-        .px_4()
-        .py_2()
-        .rounded(px(8.0))
-        .items_center()
-        .cursor_pointer()
-        .bg(move || if primary { theme().primary } else { theme().secondary })
-        .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.7))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || if primary { theme().primary_foreground } else { theme().secondary_foreground }),
-        )
-}
-
-fn field(label: &'static str, input_el: impl IntoElement) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(text(label).text_sm().text_color(move || theme().muted_foreground))
-        .child(input_el)
-}
-
-fn text_input(value: Signal<String>, placeholder: &'static str, masked: bool) -> impl IntoElement {
-    input()
-        .value(move || value.get())
-        .placeholder(placeholder)
-        .masked(masked)
-        .on_change(move |t: &str| value.set(t.to_string()))
-        .px_3()
-        .py_2()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().input)
-        .bg(move || theme().card)
-}
-
-fn header(subtitle: impl IntoReactive<SharedString>) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(text("Tide").text_size(px(20.0)).font_weight(FontWeight::BOLD))
-        .child(text(subtitle).text_sm().text_color(move || theme().muted_foreground))
-}
-
-fn setup_screen(
-    server: Signal<String>,
-    token: Signal<String>,
-    folder: Signal<String>,
-    remote: Signal<String>,
-    error: Signal<String>,
-    busy: Signal<bool>,
-    connect: impl Fn() + Copy + 'static,
-    pick_folder: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_1()
-        .p_6()
-        .gap_4()
-        .child(header("连接你的 Tide 服务器，选一个服务器上的文件夹同步到这台电脑"))
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .gap_4()
-                    .child(field("服务器地址", text_input(server, "https://drive.example.com", false)))
-                    .child(field("访问令牌", text_input(token, "服务器 /etc/tide/token 里的内容", true)))
-                    .child(folder_picker(server, token, remote, folder, error, pick_folder))
-                    .child(when(move || !error.get().is_empty(), move || {
-                        text(move || error.get()).text_sm().text_color(move || theme().destructive)
-                    })),
-            ),
-        )
-        .child(button(move || if busy.get() { SharedString::from("正在连接…") } else { SharedString::from("连接并开始同步") }, true, connect))
-}
-
-fn human_size(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[i]) }
-}
-
-/// Picks a server directory (typed, or browsed on the server) and the local
-/// folder it syncs with.
-fn folder_picker(
-    server: Signal<String>,
-    token: Signal<String>,
-    remote: Signal<String>,
-    local: Signal<String>,
-    error: Signal<String>,
-    pick_local: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    let browsing = signal(false);
-    let dir = signal(String::new());
-    let dirs = signal(Vec::<ServerDir>::new());
-    let loading = signal(false);
-    let load = move |d: String| {
-        if loading.get_untracked() {
-            return;
-        }
-        loading.set(true);
-        let s = server.get_untracked().trim().trim_end_matches('/').to_string();
-        let t = token.get_untracked().trim().to_string();
-        spawn(async move {
-            let got = blocking(move || Api::new(&s, &t).folders(&d).map(|v| (d, v)).map_err(|e| format!("{e:#}")))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            loading.set(false);
-            match got {
-                Ok((d, v)) => {
-                    dir.set(d);
-                    dirs.set(v);
-                    browsing.set(true);
-                    error.set(String::new());
-                }
-                Err(e) => error.set(format!("读不到服务器上的目录：{e}")),
-            }
-        });
-    };
-    let browser = move || {
-        view()
-            .gap_1()
-            .p_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(move || theme().border)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text(move || {
-                            let d = dir.get();
-                            if d.is_empty() { "/（整个服务器）".to_string() } else { format!("/{d}") }
-                        })
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .flex_1(),
-                    )
-                    .child(when(move || !dir.get().is_empty(), move || {
-                        button("上一级", false, move || {
-                            let d = dir.get_untracked();
-                            load(d.rsplit_once('/').map(|(up, _)| up.to_string()).unwrap_or_default());
-                        })
-                    }))
-                    .child(button("选这个", true, move || {
-                        remote.set(dir.get_untracked());
-                        browsing.set(false);
-                    })),
-            )
-            .child(when(move || dirs.get().is_empty(), || {
-                text("这里没有子文件夹").text_xs().py_1().text_color(move || theme().muted_foreground)
-            }))
-            .child(each(
-                move || dirs.get(),
-                |d: &ServerDir| d.name.clone(),
-                move |r, _| {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.7))
-                        .on_press(move || {
-                            let d = dir.get_untracked();
-                            let n = r.get_untracked().name;
-                            load(if d.is_empty() { n } else { format!("{d}/{n}") });
-                        })
-                        .child(text(move || r.get().name).text_sm().truncate().flex_1())
-                        .child(
-                            text(move || {
-                                let d = r.get();
-                                format!("{} 个文件 · {}  ›", d.files, human_size(d.size))
-                            })
-                            .text_xs()
-                            .flex_shrink_0()
-                            .text_color(move || theme().muted_foreground),
-                        )
-                },
-            ))
-            .child(view().flex_row().justify_end().child(button("收起", false, move || browsing.set(false))))
-    };
-    // 0: a local folder goes up to the server; 1: a server folder comes down.
-    let mode = signal(0u8);
-    let tab = move |label: &'static str, i: u8| {
-        view()
-            .flex_1()
-            .py_2()
-            .items_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(move || if mode.get() == i { theme().card } else { theme().secondary })
-            .on_press(move || {
-                mode.set(i);
-                browsing.set(false);
-            })
-            .child(
-                text(label)
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || if mode.get() == i { theme().foreground } else { theme().muted_foreground }),
-            )
-    };
-    let remote_field = move |label: &'static str| {
-        field(
-            label,
-            view()
-                .flex_row()
-                .gap_2()
-                .items_center()
-                .child(view().flex_1().child(text_input(remote, "留空 = 整个服务器", false)))
-                .child(button(
-                    move || if loading.get() { SharedString::from("读取中…") } else { SharedString::from("浏览…") },
-                    false,
-                    move || load(config::clean_remote(&remote.get_untracked()).unwrap_or_default()),
-                )),
-        )
-    };
-    let local_field = move |label: &'static str| {
-        field(
-            label,
-            view()
-                .flex_row()
-                .gap_2()
-                .items_center()
-                .child(view().flex_1().child(text_input(local, r"D:\Tide", false)))
-                .child(button("选择…", false, pick_local)),
-        )
-    };
-    let hint = move |t: &'static str| text(t).text_xs().text_color(move || theme().muted_foreground);
-    view()
-        .gap_3()
-        .child(
-            view()
-                .flex_row()
-                .gap_1()
-                .p(px(3.0))
-                .rounded(px(8.0))
-                .bg(move || theme().secondary)
-                .child(tab("同步本机的文件夹", 0))
-                .child(tab("下载服务器上的文件夹", 1)),
-        )
-        .child(
-            when(move || mode.get() == 0, move || {
-                view()
-                    .gap_3()
-                    .child(local_field("本机的文件夹"))
-                    .child(remote_field("放到服务器上的位置"))
-                    .child(when(move || browsing.get(), browser))
-                    .child(hint("这个文件夹里的文件会上传到服务器上的这个位置，之后两边自动同步。服务器位置默认用文件夹的名字。"))
-            })
-            .otherwise(move || {
-                view()
-                    .gap_3()
-                    .child(remote_field("服务器上的文件夹"))
-                    .child(when(move || browsing.get(), browser))
-                    .child(local_field("下载到本机的位置"))
-                    .child(hint("服务器上这个文件夹里的文件会同步到本机这个位置，之后两边自动同步。本机文件夹不存在会自动创建。"))
-            }),
-        )
-}
-
-fn status_screen(
-    phase: Signal<String>,
-    tone: Signal<u8>,
-    detail: Signal<String>,
-    files: Signal<u64>,
-    last: Signal<String>,
-    paused: Signal<bool>,
-    rows: Signal<Vec<Row>>,
-    folders: Signal<Vec<config::Folder>>,
-    server: Signal<String>,
-    toggle_pause: impl Fn() + Copy + 'static,
-    settings: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    let dot = view().w(px(10.0)).h(px(10.0)).rounded(px(5.0)).bg(move || match tone.get() {
-        1 => rgb(0x16a34a).into(),
-        2 => rgb(0x2563eb).into(),
-        3 => theme().destructive,
-        _ => theme().muted_foreground,
-    });
-    let host = move || {
-        let s = server.get();
-        let s = s.split_once("://").map(|(_, h)| h.to_string()).unwrap_or(s);
-        s.trim_end_matches('/').to_string()
-    };
-    view()
-        .flex_1()
-        .p_5()
-        .gap_4()
-        // Top bar: what this is connected to, and the way to the rest.
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .child(text("Tide 同步盘").text_base().font_weight(FontWeight::BOLD))
-                        .child(text(host).text_xs().truncate().text_color(move || theme().muted_foreground)),
-                )
-                .child(button("网页版", false, move || {
-                    let s = server.get_untracked();
-                    spawn(async move {
-                        let _ = open_url(s).await;
-                    });
-                }))
-                .child(button("设置", false, settings)),
-        )
-        // Status.
-        .child(
-            card()
-                .py_4()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(dot)
-                        .child(text(move || phase.get()).text_lg().font_weight(FontWeight::SEMIBOLD).flex_1())
-                        .child(button(move || if paused.get() { SharedString::from("继续") } else { SharedString::from("暂停") }, false, toggle_pause))
-                        .child(button("立即同步", true, || with_sync(|h| h.sync_now()))),
-                )
-                .child(when(move || !detail.get().is_empty(), move || {
-                    text(move || detail.get()).text_sm().number_of_lines(3).text_color(move || theme().destructive)
-                }))
-                .child(
-                    text(move || format!("{} 个文件 · 上次同步 {}", files.get(), last.get()))
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        // The folders, each opened from its row.
-        .child(section("同步的文件夹"))
-        .child(card().py_2().gap_1().child(each(
-            move || folders.get(),
-            |fo: &config::Folder| fo.local.to_lowercase(),
-            move |r, _| {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
-                    .child(
-                        view()
-                            .flex_1()
-                            .gap(px(2.0))
-                            .child(text(move || folder_name(&r.get().local)).text_sm().font_weight(FontWeight::MEDIUM).truncate())
-                            .child(
-                                text(move || {
-                                    let fo = r.get();
-                                    let at = if fo.remote.is_empty() { "整个服务器".to_string() } else { format!("服务器 /{}", fo.remote) };
-                                    // The server side first: a long local path is the part cut off.
-                                    format!("{at} ⇄ {}", fo.local)
-                                })
-                                .text_xs()
-                                .truncate()
-                                .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(button("打开", false, move || open_folder(r.get_untracked().local)))
-            },
-        )))
-        // Activity.
-        .child(section("最近活动"))
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .gap_1()
-                    .child(when(move || rows.get().is_empty(), || {
-                        text("还没有活动。往文件夹里放点东西试试。").text_sm().text_color(move || theme().muted_foreground)
-                    }))
-                    .child(each(
-                        move || rows.get(),
-                        |r: &Row| r.key.clone(),
-                        move |r, _| {
-                            view()
-                                .flex_row()
-                                .gap_2()
-                                .py_1()
-                                .items_center()
-                                .child(
-                                    text(move || r.get().verb)
-                                        .text_xs()
-                                        .w(px(84.0))
-                                        .flex_shrink_0()
-                                        .text_color(move || if r.get().bad { theme().destructive } else { theme().muted_foreground }),
-                                )
-                                .child(
-                                    text(move || {
-                                        let r = r.get();
-                                        if r.detail.is_empty() { r.path } else { format!("{} → {}", r.path, r.detail) }
-                                    })
-                                    .text_sm()
-                                    .truncate()
-                                    .flex_1(),
-                                )
-                                .child(text(move || r.get().time).text_xs().flex_shrink_0().text_color(move || theme().muted_foreground))
-                        },
-                    )),
-            ),
-        )
-}
-
-/// The settings page's fields.
-#[derive(Clone, Copy)]
-struct Fields {
-    server: Signal<String>,
-    token: Signal<String>,
-    folders: Signal<Vec<config::Folder>>,
-    /// The add-a-folder panel: its local folder and server directory.
-    folder: Signal<String>,
-    remote: Signal<String>,
-    adding: Signal<bool>,
-    on_demand: Signal<bool>,
-    to_tray: Signal<bool>,
-    autostart: Signal<bool>,
-    error: Signal<String>,
-    busy: Signal<bool>,
-}
-
-fn section(title: &'static str) -> impl IntoElement {
-    text(title).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(move || theme().muted_foreground)
-}
-
-fn card() -> View {
-    view()
-        .px_4()
-        .py_2()
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-}
-
-/// A labelled on/off switch; pressing anywhere on the row toggles it.
-fn switch_row(label: &'static str, hint: &'static str, value: Signal<bool>, on_toggle: impl Fn() + 'static) -> impl IntoElement {
-    let track = move |on: bool| {
-        view()
-            .w(px(36.0))
-            .h(px(20.0))
-            .flex_shrink_0()
-            .rounded(px(10.0))
-            .p(px(2.0))
-            .flex_row()
-            .justify_start()
-            .bg(move || if on { theme().primary } else { theme().muted_foreground.opacity(0.45) })
-            .child(view().when(on, |v| v.flex_1()))
-            .child(view().w(px(16.0)).h(px(16.0)).rounded(px(8.0)).bg(rgb(0xffffff)))
-    };
-    view()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .py_2()
-        .cursor_pointer()
-        .on_press(on_toggle)
-        .child(
-            view()
-                .flex_1()
-                .gap_1()
-                .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
-                .child(text(hint).text_xs().text_color(move || theme().muted_foreground)),
-        )
-        .child(when(move || value.get(), move || track(true)).otherwise(move || track(false)))
-}
-
-fn settings_screen(
-    f: Fields,
-    save: impl Fn() + Copy + 'static,
-    add_folder: impl Fn() + Copy + 'static,
-    confirm_add: impl Fn() + Copy + 'static,
-    pick_folder: impl Fn() + Copy + 'static,
-    toggle_autostart: impl Fn() + Copy + 'static,
-    disconnect: impl Fn() + Copy + 'static,
-    back: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_1()
-        .p_6()
-        .gap_4()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(text("设置").text_size(px(22.0)).font_weight(FontWeight::BOLD))
-                .child(button("返回", false, back)),
-        )
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .gap_3()
-                    .child(section("服务器"))
-                    .child(
-                        card()
-                            .py_4()
-                            .gap_3()
-                            .child(field("服务器地址", text_input(f.server, "https://drive.example.com", false)))
-                            .child(field("访问令牌", text_input(f.token, "服务器 /etc/tide/token 里的内容", true)))
-                    )
-                    .child(section("同步的文件夹"))
-                    .child(
-                        card()
-                            .py_3()
-                            .gap_3()
-                            .child(each(
-                                move || f.folders.get(),
-                                |fo: &config::Folder| fo.local.to_lowercase(),
-                                move |r, _| {
-                                    let where_ = move || {
-                                        let fo = r.get();
-                                        let mut line = if fo.remote.is_empty() {
-                                            "整个服务器（其他文件夹的目录除外）".to_string()
-                                        } else {
-                                            format!("服务器上的 /{}", fo.remote)
-                                        };
-                                        if let Some(other) = cloud::foreign(std::path::Path::new(&fo.local)) {
-                                            line.push_str(&format!(" · 在 {other} 里：完整同步，不按需下载"));
-                                        }
-                                        line
-                                    };
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .gap_1()
-                                                .child(text(move || r.get().local).text_sm().font_weight(FontWeight::MEDIUM).truncate())
-                                                .child(text(where_).text_xs().number_of_lines(2).text_color(move || theme().muted_foreground)),
-                                        )
-                                        .child(when(move || f.folders.get().len() > 1, move || {
-                                            button("移除", false, move || {
-                                                let gone = r.get_untracked().local;
-                                                let list: Vec<_> = f.folders.get_untracked().into_iter().filter(|x| x.local != gone).collect();
-                                                f.folders.set(list);
-                                            })
-                                        }))
-                                },
-                            ))
-                            .child(
-                                when(move || f.adding.get(), move || {
-                                    view()
-                                        .gap_3()
-                                        .pt_2()
-                                        .border_t_1()
-                                        .border_color(move || theme().border)
-                                        .child(text("添加文件夹").text_sm().font_weight(FontWeight::SEMIBOLD))
-                                        .child(folder_picker(f.server, f.token, f.remote, f.folder, f.error, pick_folder))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .gap_2()
-                                                .justify_end()
-                                                .child(button("取消", false, move || f.adding.set(false)))
-                                                .child(button("添加", true, confirm_add)),
-                                        )
-                                })
-                                .otherwise(move || view().flex_row().child(button("添加文件夹…", false, add_folder))),
-                            )
-                            .child(
-                                text("每个本机文件夹对应服务器上的一个文件夹。添加后立即开始同步；移除要点下面的“保存”生效。OneDrive 里的文件夹也可以添加（完整同步）。移除后不再同步：已下载的文件留在原处，没下载的占位符会去掉，服务器上的文件不受影响。")
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(section("同步"))
-                    .child(card().child(switch_row(
-                        "按需下载文件",
-                        "文件先以占位符出现，打开时才下载；在资源管理器里右键可选“始终保留在此设备上”或“释放空间”",
-                        f.on_demand,
-                        move || f.on_demand.set(!f.on_demand.get_untracked()),
-                    )))
-                    .child(section("窗口"))
-                    .child(
-                        card()
-                            .child(switch_row(
-                                "最小化到系统托盘",
-                                "最小化时隐藏窗口，点托盘图标再打开；关闭窗口同样留在托盘里继续同步",
-                                f.to_tray,
-                                move || f.to_tray.set(!f.to_tray.get_untracked()),
-                            ))
-                            .child(switch_row("开机自动启动", "登录 Windows 后在托盘里开始同步（立即生效）", f.autostart, toggle_autostart)),
-                    )
-                    .child(when(move || !f.error.get().is_empty(), move || {
-                        text(move || f.error.get()).text_sm().text_color(move || theme().destructive)
-                    }))
-                    .child(section("断开"))
-                    .child(
-                        card()
-                            .py_3()
-                            .gap_2()
-                            .child(
-                                text("停止同步并忘记令牌。服务器上的文件不受影响；按需下载的占位符会从本机移除，已下载的文件保留。")
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(
-                                view().flex_row().child(
-                                    view()
-                                        .px_4()
-                                        .py_2()
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(move || theme().destructive)
-                                        .hover(|s| s.opacity(0.85))
-                                        .on_press(disconnect)
-                                        .child(
-                                            text("断开此电脑")
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().destructive),
-                                        ),
-                                ),
-                            ),
-                    ),
-            ),
-        )
-        .child(button(
-            move || if f.busy.get() { SharedString::from("正在连接…") } else { SharedString::from("保存") },
-            true,
-            save,
-        ))
 }
 
 #[native_module("tide/native")]
