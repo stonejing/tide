@@ -18,20 +18,25 @@ use serde::{Deserialize, Serialize};
 use tide_proto::*;
 use tokio::io::AsyncWriteExt;
 
-use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, tombstone};
+use crate::dav::serve;
+use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, tombstone, ts};
 
 const INDEX: &str = include_str!("../web/index.html");
+/// hls.js 1.7.5 (Apache-2.0, see web/hls.LICENSE), which plays TS videos.
+const HLS_JS: &str = include_str!("../web/hls.min.js");
 pub(crate) const PREVIEW_CSP: &str = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
 const SESSION_AGE: u64 = 30 * 24 * 3600;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route("/", get(index))
+        .route("/hls-1.7.5.min.js", get(hls_js))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/stats", get(stats))
         .route("/api/list", get(list))
         .route("/api/file", get(download))
+        .route("/api/playlist", get(playlist))
         .route("/api/upload", put(upload))
         .route("/api/remove", post(remove))
         .route("/api/history", get(history))
@@ -47,6 +52,17 @@ async fn index() -> impl IntoResponse {
             (header::X_FRAME_OPTIONS, "DENY"),
         ],
         Html(INDEX),
+    )
+}
+
+async fn hls_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            // Its name has the version in it.
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        HLS_JS,
     )
 }
 
@@ -208,12 +224,10 @@ impl FileQuery {
     }
 }
 
-async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<FileQuery>) -> ApiResult<Response> {
-    s.check(&headers)?;
-    let path = q.path.clone();
-    let version = q.version;
-    let entry = s
-        .with_db(move |conn| {
+impl Server {
+    /// The file's current version or, if given, that one.
+    async fn version_of(self: &Arc<Self>, path: String, version: Option<i64>) -> ApiResult<Entry> {
+        self.with_db(move |conn| {
             if let Some(v) = version {
                 return Ok(conn
                     .query_row(
@@ -226,33 +240,70 @@ async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Qu
             }
             Ok(entry_by_key(conn, &path_key(&path))?.filter(|e| !e.deleted))
         })
-        .await?;
-    let Some(entry) = entry else {
-        return Ok((StatusCode::NOT_FOUND, "not found").into_response());
-    };
-
-    let name = entry.path.rsplit('/').next().unwrap_or("file");
-    let disposition = format!(
-        "{}; filename*=UTF-8''{}",
-        if q.inline() { "inline" } else { "attachment" },
-        percent_encode(name)
-    );
-    let mut resp = s.content(&entry, 0..entry.size).into_response();
-    let h = resp.headers_mut();
-    let mime = content_type(name);
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(entry.size));
-    if let Ok(v) = HeaderValue::from_str(&disposition) {
-        h.insert(header::CONTENT_DISPOSITION, v);
+        .await?
+        .ok_or(ApiError::Status(StatusCode::NOT_FOUND, "not found"))
     }
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    // Previews must not run scripts with the UI's cookie (an SVG or HTML
-    // file opened inline would). Not for PDFs: browsers refuse to show them
-    // in a sandbox, and their viewers run apart from the page.
-    if mime != "application/pdf" {
-        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PREVIEW_CSP));
+
+    fn source(&self, entry: &Entry) -> ts::Source {
+        ts::Source::new(entry.chunks.iter().map(|c| (self.chunk_path(&c.h), c.n as u64)))
+    }
+}
+
+/// Runs file reads apart from the async threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> ApiResult<T> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(|e| ApiError::Internal(e.into()))??)
+}
+
+async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<FileQuery>) -> ApiResult<Response> {
+    s.check(&headers)?;
+    let disposition = if q.inline() { "inline" } else { "attachment" };
+    let entry = s.version_of(q.path, q.version).await?;
+    let name = entry.path.rsplit('/').next().unwrap_or("file");
+    let mut mime = content_type(name);
+    // `.ts` is TypeScript or a video.
+    if name.to_ascii_lowercase().ends_with(".ts") {
+        let mut source = s.source(&entry);
+        if blocking(move || ts::is_ts(&mut source)).await? {
+            mime = "video/mp2t";
+        }
+    }
+    let mut resp = serve(&s, &entry, mime, &headers, false);
+    if let Ok(v) = HeaderValue::from_str(&format!("{disposition}; filename*=UTF-8''{}", percent_encode(name))) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(resp)
+}
+
+/// `GET /api/playlist?path=..`: a TS video as an HLS playlist, whose pieces are
+/// ranges of `/api/file`. 415 if the file is something else, 422 if no browser
+/// can play it.
+async fn playlist(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<FileQuery>) -> ApiResult<Response> {
+    const KEPT: usize = 32;
+    s.check(&headers)?;
+    let entry = s.version_of(q.path, q.version).await?;
+    let known = {
+        let cuts = s.ts_cuts.lock().unwrap_or_else(|e| e.into_inner());
+        cuts.iter().find(|c| c.0 == entry.hash).map(|c| c.1.clone())
+    };
+    let pieces = match known {
+        Some(p) => p,
+        None => {
+            let mut source = s.source(&entry);
+            let pieces = blocking(move || ts::pieces(&mut source)).await?.map_err(|e| match e {
+                ts::Unfit::NotTs => ApiError::Status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "not a TS video"),
+                ts::Unfit::Codec => ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, "browsers cannot play this video's format"),
+            })?;
+            let pieces = Arc::new(pieces);
+            let mut cuts = s.ts_cuts.lock().unwrap_or_else(|e| e.into_inner());
+            cuts.push_front((entry.hash.clone(), pieces.clone()));
+            cuts.truncate(KEPT);
+            pieces
+        }
+    };
+    // This version, also when the file is replaced while it plays.
+    let url = format!("/api/file?path={}&version={}&inline=1", percent_encode(&entry.path), entry.version);
+    let headers = [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "private, no-cache")];
+    Ok((headers, ts::playlist(&url, &pieces)).into_response())
 }
 
 pub(crate) fn percent_encode(s: &str) -> String {
@@ -285,6 +336,7 @@ pub(crate) fn content_type(name: &str) -> &'static str {
         "pdf" => "application/pdf",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "flac" => "audio/flac",

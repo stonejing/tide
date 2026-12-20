@@ -6,7 +6,7 @@
 //! - `chunks/ab/<hash>`: chunk bodies, named by their BLAKE3
 //! - `chunks/tmp/`: uploads being received
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 pub mod dav;
+mod ts;
 mod web;
 
 /// Replaced versions kept per file (the current one not counted).
@@ -47,6 +48,8 @@ pub struct Server {
     nonce: AtomicU64,
     /// WebDAV locks by token. Only touched while holding `db`.
     locks: Mutex<dav::Locks>,
+    /// How the TS videos last played are cut, by content hash.
+    ts_cuts: Mutex<VecDeque<(String, Arc<Vec<ts::Piece>>)>>,
 }
 
 impl Server {
@@ -72,6 +75,7 @@ impl Server {
             seq: watch::channel(seq).0,
             nonce: AtomicU64::new(0),
             locks: Mutex::default(),
+            ts_cuts: Mutex::default(),
         }))
     }
 

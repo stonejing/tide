@@ -490,11 +490,12 @@ window.addEventListener("beforeunload", (e) => { if (active || queue.length) { e
 
 // ---- preview ----
 // Files open in the page: Markdown rendered here in the browser, text and
-// code as is, images, PDF, audio and video by the browser itself.
+// code as is, images, PDF, audio and video by the browser itself. TS videos,
+// which browsers do not play, go through hls.js (loaded when first needed).
 const KIND = {};
 for (const e of "md markdown mdown mkd".split(" ")) KIND[e] = "md";
 for (const e of "png jpg jpeg gif webp avif svg bmp ico".split(" ")) KIND[e] = "img";
-for (const e of "mp4 m4v webm mov".split(" ")) KIND[e] = "video";
+for (const e of "mp4 m4v webm mov mkv".split(" ")) KIND[e] = "video";
 for (const e of "mp3 m4a flac wav ogg oga opus aac".split(" ")) KIND[e] = "audio";
 KIND.pdf = "pdf";
 for (const e of ("txt text log csv tsv json jsonl ndjson toml yaml yml ini cfg conf env properties rs py pyw js mjs cjs ts tsx jsx "
@@ -516,9 +517,83 @@ function decode(buf) {
   catch { try { return new TextDecoder("gb18030").decode(buf); } catch { return new TextDecoder().decode(buf); } }
 }
 
+// What the preview plays: its <video> or <audio>, and hls.js for TS.
+let media = null, hls = null;
+function stopMedia() {
+  if (hls) hls.destroy();
+  if (media) { media.onerror = null; media.pause(); media.removeAttribute("src"); media.load(); } // Ends the download too.
+  media = hls = null;
+}
+
+function cannotPlay(path, why) {
+  stopMedia();
+  $("vBody").className = "body";
+  $("vBody").innerHTML = `<div class="empty">${esc(why)}<br><br><a class="btn primary" href="${fileUrl(path)}" download>下载 ${esc(path.split("/").pop())}</a></div>`;
+}
+const BAD_MEDIA = "浏览器放不了这个文件：编码不支持，或者文件已损坏。可以下载后用播放器打开。";
+
+// Puts an empty player in the preview.
+function player(tag, path) {
+  const el = document.createElement(tag);
+  el.controls = el.autoplay = el.playsInline = true;
+  el.onerror = () => cannotPlay(path, BAD_MEDIA);
+  if (tag === "video") {
+    el.className = "pv-media";
+    el.onloadeddata = () => { if (!el.videoWidth) toast("只有声音：文件里没有画面，或者浏览器不支持画面的编码"); };
+  }
+  $("vBody").className = "body center";
+  $("vBody").replaceChildren(el);
+  return media = el;
+}
+
+let hlsLoading = null;
+const loadHls = () => hlsLoading ||= new Promise((ok, fail) => {
+  const s = document.createElement("script");
+  s.src = "/hls-1.7.5.min.js";
+  s.onload = () => ok(window.Hls);
+  s.onerror = () => { hlsLoading = null; s.remove(); fail(new Error("播放器加载失败，请重试")); };
+  document.head.append(s);
+});
+
+// Plays `path` if it is a TS video; false if not (then it is TypeScript).
+async function playTs(path, current) {
+  const list = "/api/playlist?path=" + encodeURIComponent(path);
+  try {
+    const res = await fetch(list, { credentials: "same-origin" });
+    if (!current()) return true;
+    if (res.status === 415) return false;
+    if (res.status === 401) { $("viewer").close(); showLogin(); return true; }
+    $("vNewTab").classList.add("hidden"); // A tab of its own could only download it.
+    if (res.status === 422) { cannotPlay(path, "浏览器不支持这个视频的编码（MPEG-2 等）。可以下载后用播放器打开。"); return true; }
+    if (!res.ok) throw new Error(res.status === 404 ? "文件不存在" : res.statusText || "打不开这个文件");
+    const Hls = await loadHls();
+    if (!current()) return true;
+    const el = player("video", path);
+    if (!Hls.isSupported()) { el.src = list; return true; } // Older iPhones play HLS themselves.
+    el.onerror = null; // hls.js reports these, and may recover.
+    const h = hls = new Hls({ backBufferLength: 60 });
+    let recoveries = 0;
+    h.on(Hls.Events.ERROR, (_, d) => {
+      if (!d.fatal || hls !== h) return;
+      if (d.type === Hls.ErrorTypes.MEDIA_ERROR && !/codec/i.test(d.details) && recoveries++ < 3) h.recoverMediaError();
+      else cannotPlay(path, d.type === Hls.ErrorTypes.NETWORK_ERROR ? "加载视频时出错，请重试。" : BAD_MEDIA);
+    });
+    h.loadSource(list);
+    h.attachMedia(el);
+  } catch (e) {
+    if (current()) cannotPlay(path, e.message);
+  }
+  return true;
+}
+
+let previews = 0;
 async function preview(path, bytes) {
   const kind = kindOf(path);
+  const turn = ++previews;
+  const current = () => turn === previews && viewing === path; // Not closed, no other file opened.
+  stopMedia();
   viewing = path;
+  $("vNewTab").classList.remove("hidden");
   const name = path.split("/").pop();
   $("vTitle").textContent = name;
   $("vTitle").title = path;
@@ -535,8 +610,11 @@ async function preview(path, bytes) {
   }
   if (kind === "img") { body.classList.add("center"); body.innerHTML = `<img class="pv-img" src="${url}" alt="${esc(name)}">`; return; }
   if (kind === "pdf") { body.classList.add("flush"); body.innerHTML = `<iframe class="pv-frame" src="${url}" title="${esc(name)}"></iframe>`; return; }
-  if (kind === "video") { body.classList.add("center"); body.innerHTML = `<video class="pv-media" src="${url}" controls autoplay></video>`; return; }
-  if (kind === "audio") { body.classList.add("center"); body.innerHTML = `<audio src="${url}" controls autoplay></audio>`; return; }
+  if (kind === "video" || kind === "audio") { player(kind, path).src = url; return; }
+  if (extOf(path) === "ts") {
+    body.innerHTML = `<div class="empty">加载中…</div>`;
+    if (await playTs(path, current) || !current()) return;
+  }
 
   if (bytes > TEXT_LIMIT) {
     body.innerHTML = `<div class="empty">文件太大（${size(bytes)}），不在网页里预览。<br><br><a class="btn primary" href="${fileUrl(path)}" download>下载</a></div>`;
@@ -552,10 +630,10 @@ async function preview(path, bytes) {
     if (len > TEXT_LIMIT) throw new Error(`文件太大（${size(len)}）`);
     text = decode(await res.arrayBuffer());
   } catch (e) {
-    if (viewing === path) body.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    if (current()) body.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
     return;
   }
-  if (viewing !== path) return; // Another file was opened meanwhile.
+  if (!current()) return;
   if (kind === "md") {
     body.innerHTML = `<article class="md">${md(text, mdCtx(path))}</article>`;
   } else {
@@ -567,7 +645,7 @@ async function preview(path, bytes) {
 }
 
 $("vClose").onclick = () => $("viewer").close();
-$("viewer").addEventListener("close", () => { viewing = null; $("vBody").innerHTML = ""; });
+$("viewer").addEventListener("close", () => { stopMedia(); viewing = null; $("vBody").innerHTML = ""; });
 $("vHist").onclick = () => { if (viewing) showHistory(viewing); };
 $("vBody").onclick = (e) => {
   const a = e.target.closest("a");

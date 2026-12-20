@@ -790,6 +790,54 @@ fn parse_range(value: &str, size: u64) -> Option<Option<std::ops::Range<u64>>> {
     Some((range.start < range.end).then_some(range))
 }
 
+/// A file's content as `headers` ask for it: all of it, a range, or nothing if
+/// the client has it already.
+pub(crate) fn serve(s: &Server, entry: &Entry, mime: &'static str, headers: &HeaderMap, head: bool) -> Response {
+    let tag = etag(&entry.hash);
+    let mut resp = if text(headers, "if-none-match").is_some_and(|l| names_etag(l, Some(&tag))) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let range = text(headers, "range")
+            .filter(|_| text(headers, "if-range").is_none_or(|t| t == tag))
+            .and_then(|r| parse_range(r, entry.size));
+        let (code, range) = match range {
+            Some(None) => {
+                let all = format!("bytes */{}", entry.size);
+                return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, all)]).into_response();
+            }
+            Some(Some(r)) => (StatusCode::PARTIAL_CONTENT, r),
+            None => (StatusCode::OK, 0..entry.size),
+        };
+        let length = range.end - range.start;
+        let content_range = format!("bytes {}-{}/{}", range.start, range.end.saturating_sub(1), entry.size);
+        let mut resp = (code, if head { Body::empty() } else { s.content(entry, range) }).into_response();
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if code == StatusCode::PARTIAL_CONTENT
+            && let Ok(v) = HeaderValue::from_str(&content_range)
+        {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        // Files must not run scripts with the web UI's cookie (an SVG or HTML
+        // file opened in the browser would). Not for PDFs: browsers refuse to
+        // show them in a sandbox, and their viewers run apart from the page.
+        if mime != "application/pdf" {
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PREVIEW_CSP));
+        }
+        resp
+    };
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    if let (Ok(tag), Ok(date)) = (HeaderValue::from_str(&tag), HeaderValue::from_str(&http_date(entry.mtime))) {
+        h.insert(header::ETAG, tag);
+        h.insert(header::LAST_MODIFIED, date);
+    }
+    resp
+}
+
 async fn get(s: &Arc<Server>, access: Access, path: String, headers: &HeaderMap, head: bool) -> ApiResult<Response> {
     let node = s.with_db(move |conn| find(conn, &access, &path)).await?;
     let entry = match node {
@@ -804,47 +852,7 @@ async fn get(s: &Arc<Server>, access: Access, path: String, headers: &HeaderMap,
     if text(headers, "if-match").is_some_and(|l| !names_etag(l, Some(&tag))) {
         return fail(StatusCode::PRECONDITION_FAILED, "the file has changed");
     }
-    let mut resp = if text(headers, "if-none-match").is_some_and(|l| names_etag(l, Some(&tag))) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let range = text(headers, "range")
-            .filter(|_| text(headers, "if-range").is_none_or(|t| t == tag))
-            .and_then(|r| parse_range(r, entry.size));
-        let (code, range) = match range {
-            Some(None) => {
-                let all = format!("bytes */{}", entry.size);
-                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, all)]).into_response());
-            }
-            Some(Some(r)) => (StatusCode::PARTIAL_CONTENT, r),
-            None => (StatusCode::OK, 0..entry.size),
-        };
-        let length = range.end - range.start;
-        let content_range = format!("bytes {}-{}/{}", range.start, range.end.saturating_sub(1), entry.size);
-        let mut resp = (code, if head { Body::empty() } else { s.content(&entry, range) }).into_response();
-        let h = resp.headers_mut();
-        let mime = content_type(name_of(&entry.path));
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if code == StatusCode::PARTIAL_CONTENT
-            && let Ok(v) = HeaderValue::from_str(&content_range)
-        {
-            h.insert(header::CONTENT_RANGE, v);
-        }
-        // As for the web UI's previews, whose origin this shares.
-        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        if mime != "application/pdf" {
-            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PREVIEW_CSP));
-        }
-        resp
-    };
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-    if let (Ok(tag), Ok(date)) = (HeaderValue::from_str(&tag), HeaderValue::from_str(&http_date(entry.mtime))) {
-        h.insert(header::ETAG, tag);
-        h.insert(header::LAST_MODIFIED, date);
-    }
-    Ok(resp)
+    Ok(serve(s, &entry, content_type(name_of(&entry.path)), headers, head))
 }
 
 async fn propfind(s: &Arc<Server>, access: Access, path: String, headers: &HeaderMap, body: Body) -> ApiResult<Response> {
