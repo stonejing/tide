@@ -79,6 +79,7 @@ pub fn stat(root: &Path, rel: &str) -> Option<(u64, i64)> {
 pub fn scan(root: &Path) -> anyhow::Result<Scan> {
     let mut out = Scan { files: Vec::new(), dirs: Vec::new(), skipped: Vec::new(), incomplete: false };
     let walker = walkdir::WalkDir::new(root)
+        .sort_by_file_name()
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || e.file_name().to_str().is_none_or(|n| !ignored(n)));

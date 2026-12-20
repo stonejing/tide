@@ -757,7 +757,7 @@ fn settings(cx: Ctx) -> impl IntoElement {
                         .p(px(16.0))
                         .gap(px(14.0))
                         .child(field("服务器地址", text_input(cx.server, "https://drive.example.com", false)))
-                        .child(field("访问令牌", text_input(cx.token, "服务器 /etc/tide/token 里的内容", true))),
+                        .child(field("访问令牌", text_input(cx.token, "在服务器上运行 tide-server token 查看", true))),
                 ))
                 .child(group(
                     "同步",
@@ -824,9 +824,10 @@ fn settings(cx: Ctx) -> impl IntoElement {
 }
 
 /// The first run: what Tide is on the left, the connection on the right.
-/// The server is known; only the token has to be typed.
+/// A server already known (an earlier connection, or a build for one server)
+/// is shown by name; only the token has to be typed.
 fn setup(cx: Ctx) -> impl IntoElement {
-    let other = signal(false);
+    let other = signal(cx.server.get_untracked().is_empty());
     let point = |glyph: &'static str, title: &'static str, about: &'static str| {
         view()
             .flex_row()
@@ -866,7 +867,7 @@ fn setup(cx: Ctx) -> impl IntoElement {
                             .p(px(16.0))
                             .gap(px(14.0))
                             .child(when(move || other.get(), move || {
-                                field("服务器地址", text_input(cx.server, config::DEFAULT_SERVER, false))
+                                field("服务器地址", text_input(cx.server, "https://drive.example.com", false))
                             })
                             .otherwise(move || {
                                 view()
@@ -883,8 +884,8 @@ fn setup(cx: Ctx) -> impl IntoElement {
                                     )
                                     .child(button(Kind::Secondary, "", "换服务器", move || other.set(true)))
                             }))
-                            .child(field("访问令牌", text_input(cx.token, "服务器 /etc/tide/token 里的内容", true)))
-                            .child(hint("令牌相当于密码，每台电脑只要填一次，之后会记住。")),
+                            .child(field("访问令牌", text_input(cx.token, "在服务器上运行 tide-server token 查看", true)))
+                            .child(hint("填你自己部署的 Tide 服务器。在服务器上运行 tide-server token 可以看到令牌，它相当于密码，每台电脑只要填一次。")),
                     ))
                     .child(group("第一个同步的文件夹", "以后可以再添加别的文件夹", folder_picker(cx)))
                     .child(banner(move || cx.error.get()))
@@ -921,10 +922,10 @@ fn folder_picker(cx: Ctx) -> impl IntoElement {
             return;
         }
         loading.set(true);
-        let s = cx.server.get_untracked().trim().trim_end_matches('/').to_string();
+        let s = config::clean_server(&cx.server.get_untracked());
         let t = cx.token.get_untracked().trim().to_string();
         spawn(async move {
-            let got = blocking(move || Api::new(&s, &t).folders(&d).map(|v| (d, v)).map_err(|e| format!("{e:#}")))
+            let got = blocking(move || Api::new(&s?, &t).folders(&d).map(|v| (d, v)).map_err(|e| format!("{e:#}")))
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             loading.set(false);

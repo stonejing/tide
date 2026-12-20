@@ -1,0 +1,80 @@
+# Publishes a version: push a tag like v0.4.0 (the same version as in
+# Cargo.toml and desktop/Cargo.toml). Nothing is published unless every check
+# in ci.yml passes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag matches the version in the code
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::use a tag like v1.2.3"; exit 1; }
+          for f in Cargo.toml desktop/Cargo.toml; do
+            in_file=$(sed -n 's/^version = "\(.*\)"/\1/p' "$f" | head -n 1)
+            [ "$in_file" = "$version" ] || { echo "::error file=$f::$f says $in_file, the tag $version"; exit 1; }
+          done
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: docker-*
+          path: docker
+      - name: Docker image
+        run: |
+          mkdir image
+          mv docker/docker-amd64 image/amd64
+          mv docker/docker-arm64 image/arm64
+          image=ghcr.io/${GITHUB_REPOSITORY,,}-server
+          version=${GITHUB_REF_NAME#v}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build --push -f deploy/Dockerfile --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$version" \
+            --label org.opencontainers.image.licenses=MIT \
+            -t "$image:$version" -t "$image:latest" image
+      - name: GitHub release
+        run: |
+          cp deploy/docker-compose.yml dist/
+          (cd dist && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .)
+          cat > notes.md <<NOTES
+          **Windows 客户端**：下载 \`Tide-Setup-${GITHUB_REF_NAME#v}.exe\` 安装，首次启动时填写自己的服务器地址和令牌。
+
+          **服务端（Linux）**：一条命令安装或升级：
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/deploy/install.sh | sudo sh
+          \`\`\`
+
+          也可以用 Docker：镜像 \`ghcr.io/${GITHUB_REPOSITORY,,}-server:${GITHUB_REF_NAME#v}\`。详细步骤见 [部署说明](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/部署.md)。
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Tide ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md --generate-notes

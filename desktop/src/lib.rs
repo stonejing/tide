@@ -706,11 +706,11 @@ impl Ctx {
             return;
         }
         let fail = |e: &str| self.error.set(e.into());
-        cfg.server = cfg.server.trim().trim_end_matches('/').to_string();
+        cfg.server = match config::clean_server(&cfg.server) {
+            Ok(s) => s,
+            Err(e) => return fail(&e),
+        };
         cfg.token = cfg.token.trim().to_string();
-        if !cfg.server.starts_with("http://") && !cfg.server.starts_with("https://") {
-            return fail("服务器地址要以 https:// 开头");
-        }
         if cfg.token.is_empty() {
             return fail("请填写访问令牌");
         }

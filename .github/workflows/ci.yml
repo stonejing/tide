@@ -1,0 +1,176 @@
+# Tests, then builds what a release ships and tries it out: the server's
+# install script and Docker image, and the Windows installer. Every run keeps
+# the files as artifacts; release.yml publishes them.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked
+      - run: shellcheck deploy/install.sh
+
+  test-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+      - run: cargo test --workspace --locked
+      - run: cargo test --locked
+        working-directory: desktop
+
+  # Static binaries (musl): they run on any Linux distribution.
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, docker: amd64, runner: ubuntu-24.04 }
+          - { arch: aarch64, docker: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: |
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked --target "$TARGET" -p tide-server -p tide-cli
+      - name: Package
+        run: |
+          mkdir -p dist "server/tide-server-linux-$ARCH" "cli/tide-cli-linux-$ARCH"
+          cp "target/$TARGET/release/tide-server" LICENSE deploy/install.sh deploy/tide-server.service \
+            deploy/nginx-site.conf deploy/Caddyfile "server/tide-server-linux-$ARCH/"
+          cp crates/server/web/hls.LICENSE "server/tide-server-linux-$ARCH/hls.js-LICENSE"
+          cp "target/$TARGET/release/tide" LICENSE "cli/tide-cli-linux-$ARCH/"
+          chmod +x "server/tide-server-linux-$ARCH/install.sh"
+          tar -czf "dist/tide-server-linux-$ARCH.tar.gz" -C server "tide-server-linux-$ARCH"
+          tar -czf "dist/tide-cli-linux-$ARCH.tar.gz" -C cli "tide-cli-linux-$ARCH"
+      - name: Install, sync, update and uninstall
+        run: |
+          set -x
+          sudo "server/tide-server-linux-$ARCH/install.sh" --listen 127.0.0.1:18131
+          token=$(sudo tide-server token)
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:18131/api/ping
+          mkdir a b
+          echo hello > a/hello.txt
+          sleep 3 # files just written wait for the next pass
+          export TIDE_SERVER=http://127.0.0.1:18131 TIDE_TOKEN=$token
+          tide="target/$TARGET/release/tide"
+          "$tide" --folder a --state a.db --once
+          "$tide" --folder b --state b.db --once
+          cmp a/hello.txt b/hello.txt
+          # Again, as an update: settings, token and files stay.
+          sudo "server/tide-server-linux-$ARCH/install.sh"
+          test "$(sudo tide-server token)" = "$token"
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:18131/api/ping
+          sudo "server/tide-server-linux-$ARCH/install.sh" --uninstall
+          sudo test -f /srv/tide/tide.db
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-${{ matrix.docker }}
+          path: target/${{ env.TARGET }}/release/tide-server
+          if-no-files-found: error
+          retention-days: 5
+
+  docker:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: docker-amd64
+          path: image/amd64
+      - name: Build the image and start it with compose
+        run: |
+          docker build -f deploy/Dockerfile -t ghcr.io/stonejing/tide-server:ci image
+          cd deploy
+          export TIDE_VERSION=ci
+          docker compose up -d --pull never --wait --wait-timeout 90
+          token=$(docker compose exec -T tide tide-server token)
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:18130/api/ping
+          # The same with HTTPS in front.
+          export COMPOSE_PROFILES=https TIDE_DOMAIN=localhost
+          docker compose up -d
+          curl -fsSk --retry 10 --retry-all-errors -H "Authorization: Bearer $token" https://localhost/api/ping
+      - name: Logs
+        if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+      - name: NSIS
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+      - name: Build the installer
+        run: desktop\installer\build.ps1
+      - name: Build the command-line client
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p tide-cli
+      - name: Package
+        run: |
+          New-Item -ItemType Directory dist, cli | Out-Null
+          Copy-Item desktop\target\installer\Tide-Setup-*.exe dist
+          Copy-Item target\release\tide.exe, LICENSE cli
+          Compress-Archive cli\* dist\tide-cli-windows-x86_64.zip
+      - name: Install and uninstall
+        run: |
+          $dir = "$env:RUNNER_TEMP\Tide"
+          $setup = (Get-Item dist\Tide-Setup-*.exe).FullName
+          $p = Start-Process $setup "/S /D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir\tide-desktop.exe")) { throw "not installed (exit code $($p.ExitCode))" }
+          # _?= keeps the uninstaller in place, so that it can be waited for.
+          Start-Process "$dir\uninstall.exe" "/S _?=$dir" -Wait
+          if (Test-Path "$dir\tide-desktop.exe") { throw "not uninstalled" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error

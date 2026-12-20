@@ -4,6 +4,8 @@
 //!
 //! The sync root lives under `target/tmp` (Windows refuses roots in Temp).
 
+#![cfg(windows)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

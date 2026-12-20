@@ -1,0 +1,6 @@
+# Run or read on Linux: CRLF breaks them.
+*.sh text eol=lf
+*.yml text eol=lf
+/deploy/** text eol=lf
+*.png binary
+*.ico binary

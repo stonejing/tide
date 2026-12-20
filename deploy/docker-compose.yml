@@ -1,0 +1,33 @@
+# A tide server, by default with HTTPS in front (Caddy gets the certificate).
+# Put the settings in a file named .env next to this one; see .env.example.
+#
+#   docker compose up -d
+#   docker compose exec tide tide-server token    # the token clients ask for
+name: tide
+
+services:
+  tide:
+    image: ghcr.io/stonejing/tide-server:${TIDE_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "${TIDE_PORT:-127.0.0.1:18130}:18130"
+    volumes:
+      - ${TIDE_DATA:-data}:/data
+
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${TIDE_DOMAIN:-localhost} --to tide:18130
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy:/data
+    depends_on:
+      - tide
+
+volumes:
+  data:
+  caddy:

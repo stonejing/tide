@@ -155,6 +155,7 @@ impl SyncRoot {
     /// another folder. `icon` is an icon resource such as `C:\app.exe,0`.
     pub fn register(&self, folder: &Path, display_name: &str, icon: &str) -> anyhow::Result<()> {
         let folder = plain(folder);
+        let _one = registering();
         if let Some(old) = self.folder() {
             if old.as_os_str().eq_ignore_ascii_case(folder.as_os_str()) {
                 if let Ok(info) = self.id.info()
@@ -164,7 +165,7 @@ impl SyncRoot {
                     return Ok(());
                 }
             } else {
-                self.unregister()?;
+                self.unregister_locked()?;
             }
         }
         self.id
@@ -189,11 +190,23 @@ impl SyncRoot {
     /// Ends the registration. Windows turns downloaded files into plain
     /// ones and deletes the rest (they are on the server). Disconnect first.
     pub fn unregister(&self) -> anyhow::Result<()> {
+        let _one = registering();
+        self.unregister_locked()
+    }
+
+    fn unregister_locked(&self) -> anyhow::Result<()> {
         if self.id.is_registered().unwrap_or(false) {
             self.id.unregister().context("unregistering the sync root")?;
         }
         Ok(())
     }
+}
+
+/// Held while Windows' list of sync roots is changed: registering several at
+/// once can fail with "element not found".
+fn registering() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---- serving content ----
