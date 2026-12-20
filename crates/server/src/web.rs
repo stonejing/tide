@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, tombstone};
 
 const INDEX: &str = include_str!("../web/index.html");
+pub(crate) const PREVIEW_CSP: &str = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
 const SESSION_AGE: u64 = 30 * 24 * 3600;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
@@ -230,18 +231,13 @@ async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Qu
         return Ok((StatusCode::NOT_FOUND, "not found").into_response());
     };
 
-    let dir = s.chunks_dir.clone();
-    let stream = futures_util::stream::iter(entry.chunks.clone()).then(move |c| {
-        let p = dir.join(&c.h[..2]).join(&c.h);
-        async move { tokio::fs::read(p).await.map(axum::body::Bytes::from) }
-    });
     let name = entry.path.rsplit('/').next().unwrap_or("file");
     let disposition = format!(
         "{}; filename*=UTF-8''{}",
         if q.inline() { "inline" } else { "attachment" },
         percent_encode(name)
     );
-    let mut resp = Body::from_stream(stream).into_response();
+    let mut resp = s.content(&entry, 0..entry.size).into_response();
     let h = resp.headers_mut();
     let mime = content_type(name);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -254,12 +250,12 @@ async fn download(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Qu
     // file opened inline would). Not for PDFs: browsers refuse to show them
     // in a sandbox, and their viewers run apart from the page.
     if mime != "application/pdf" {
-        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"));
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PREVIEW_CSP));
     }
     Ok(resp)
 }
 
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
@@ -268,7 +264,7 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
-fn content_type(name: &str) -> &'static str {
+pub(crate) fn content_type(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "json" | "toml" | "yaml" | "yml" | "ini" | "rs" | "py" | "js" | "ts"
@@ -318,52 +314,91 @@ async fn upload(
     if !valid_path(&path) {
         return Err(ApiError::BadRequest(format!("this name cannot be synced to Windows: {path}")));
     }
-    let tmp = s.chunks_dir.join("tmp").join(format!("upload-{}", s.nonce.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let spooled = async {
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        let mut stream = body.into_data_stream();
-        while let Some(frame) = stream.next().await {
-            let bytes = frame.map_err(|e| ApiError::BadRequest(format!("upload interrupted: {e}")))?;
-            file.write_all(&bytes).await?;
-        }
-        file.flush().await?;
-        Ok::<_, ApiError>(())
-    }
-    .await;
-    if let Err(e) = spooled {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-
-    let server = s.clone();
+    let content = s.ingest(body).await?;
     let mtime = q.mtime.unwrap_or_else(now_ms);
-    let tmp2 = tmp.clone();
-    let result = tokio::task::spawn_blocking(move || -> ApiResult<i64> {
-        let file = std::fs::File::open(&tmp2)?;
-        let mut whole = blake3::Hasher::new();
-        let mut chunks = Vec::new();
-        let mut size = 0u64;
-        for chunk in fastcdc::v2020::StreamCDC::new(file, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX) {
-            let chunk = chunk.map_err(|e| ApiError::Internal(e.into()))?;
-            whole.update(&chunk.data);
-            size += chunk.length as u64;
-            let h = blake3::hash(&chunk.data).to_hex().to_string();
-            server.store_chunk(&h, &chunk.data)?;
-            chunks.push(ChunkRef { h, n: chunk.length as u32 });
-        }
-        let req = CommitReq { path, base_version: None, size, mtime, hash: whole.finalize().to_hex().to_string(), chunks };
-        let mut conn = server.db.lock().unwrap_or_else(|e| e.into_inner());
-        commit_entry(&mut conn, &req, true)
-    })
-    .await
-    .map_err(|e| ApiError::Internal(e.into()));
-    let _ = tokio::fs::remove_file(&tmp).await;
-    let version = result??;
+    let version = s.with_db(move |conn| commit_entry(conn, &content.commit_as(path, mtime), true)).await?;
     s.publish(version);
     Ok(Json(CommitResp { version }))
 }
 
+/// A file body whose chunks are in the store.
+pub(crate) struct Content {
+    pub size: u64,
+    pub hash: String,
+    pub chunks: Vec<ChunkRef>,
+}
+
+impl Content {
+    pub fn commit_as(self, path: String, mtime: i64) -> CommitReq {
+        CommitReq { path, base_version: None, size: self.size, mtime, hash: self.hash, chunks: self.chunks }
+    }
+}
+
 impl Server {
+    /// The bytes `range` of `entry`, one chunk in memory at a time.
+    pub(crate) fn content(&self, entry: &Entry, range: std::ops::Range<u64>) -> Body {
+        let mut at = 0;
+        let mut parts = Vec::new();
+        for c in &entry.chunks {
+            let (start, end) = (at, at + c.n as u64);
+            at = end;
+            if start < range.end && end > range.start {
+                let cut = (range.start.max(start) - start) as usize..(range.end.min(end) - start) as usize;
+                parts.push((self.chunk_path(&c.h), cut));
+            }
+        }
+        Body::from_stream(futures_util::stream::iter(parts).then(|(path, cut)| async move {
+            let data = axum::body::Bytes::from(tokio::fs::read(path).await?);
+            if cut.end > data.len() {
+                return Err(std::io::Error::other("chunk shorter than its index entry"));
+            }
+            Ok(data.slice(cut))
+        }))
+    }
+
+    /// Receives a whole file into the chunk store. Nothing refers to the
+    /// chunks until they are committed; an interrupted body is an error.
+    pub(crate) async fn ingest(self: &Arc<Self>, body: Body) -> ApiResult<Content> {
+        let tmp = self.chunks_dir.join("tmp").join(format!("upload-{}", self.nonce.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let spooled = async {
+            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut stream = body.into_data_stream();
+            while let Some(frame) = stream.next().await {
+                let bytes = frame.map_err(|e| ApiError::BadRequest(format!("upload interrupted: {e}")))?;
+                file.write_all(&bytes).await?;
+            }
+            file.flush().await?;
+            Ok::<_, ApiError>(())
+        }
+        .await;
+        if let Err(e) = spooled {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+
+        let server = self.clone();
+        let tmp2 = tmp.clone();
+        let result = tokio::task::spawn_blocking(move || -> ApiResult<Content> {
+            let file = std::fs::File::open(&tmp2)?;
+            let mut whole = blake3::Hasher::new();
+            let mut chunks = Vec::new();
+            let mut size = 0u64;
+            for chunk in fastcdc::v2020::StreamCDC::new(file, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX) {
+                let chunk = chunk.map_err(|e| ApiError::Internal(e.into()))?;
+                whole.update(&chunk.data);
+                size += chunk.length as u64;
+                let h = blake3::hash(&chunk.data).to_hex().to_string();
+                server.store_chunk(&h, &chunk.data)?;
+                chunks.push(ChunkRef { h, n: chunk.length as u32 });
+            }
+            Ok(Content { size, hash: whole.finalize().to_hex().to_string(), chunks })
+        })
+        .await
+        .map_err(|e| ApiError::Internal(e.into()));
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result?
+    }
+
     /// Stores a chunk unless the index has it (blocking).
     fn store_chunk(&self, hash: &str, data: &[u8]) -> ApiResult<()> {
         {

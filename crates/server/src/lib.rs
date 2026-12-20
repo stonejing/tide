@@ -26,6 +26,7 @@ use tide_proto::*;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
+pub mod dav;
 mod web;
 
 /// Replaced versions kept per file (the current one not counted).
@@ -44,6 +45,8 @@ pub struct Server {
     session: String,
     seq: watch::Sender<i64>,
     nonce: AtomicU64,
+    /// WebDAV locks by token. Only touched while holding `db`.
+    locks: Mutex<dav::Locks>,
 }
 
 impl Server {
@@ -68,6 +71,7 @@ impl Server {
             token,
             seq: watch::channel(seq).0,
             nonce: AtomicU64::new(0),
+            locks: Mutex::default(),
         }))
     }
 
@@ -223,6 +227,16 @@ fn open_db(path: &Path) -> anyhow::Result<Connection> {
             hash TEXT PRIMARY KEY,
             size INTEGER NOT NULL,
             created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS dav_dirs(
+            key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS dav_passwords(
+            name TEXT PRIMARY KEY,
+            hash TEXT NOT NULL,
+            dir TEXT NOT NULL,
+            read_only INTEGER NOT NULL,
+            created INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
          INSERT OR IGNORE INTO meta VALUES('seq', 0);",
     )?;
@@ -292,6 +306,7 @@ pub enum ApiError {
     Unauthorized,
     BadRequest(String),
     Conflict(Option<Entry>),
+    Status(StatusCode, &'static str),
     Internal(anyhow::Error),
 }
 
@@ -314,6 +329,7 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized => err(StatusCode::UNAUTHORIZED, "bad token".into()),
             ApiError::BadRequest(m) => err(StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(current) => (StatusCode::CONFLICT, Json(ConflictResp { current })).into_response(),
+            ApiError::Status(code, m) => err(code, m.into()),
             ApiError::Internal(e) => {
                 tracing::error!("{e:#}");
                 err(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -333,6 +349,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/commit", post(commit))
         .route("/api/delete", post(delete))
         .merge(web::routes())
+        .merge(dav::routes())
         // Commit bodies list every chunk of a file: ~80 bytes per MiB.
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(server)
@@ -510,6 +527,14 @@ async fn commit(
 /// commits (web uploads, restores) replace whatever is there; the replaced
 /// version stays in the history either way.
 pub(crate) fn commit_entry(conn: &mut Connection, req: &CommitReq, force: bool) -> ApiResult<i64> {
+    let tx = conn.transaction()?;
+    let version = commit_in(&tx, req, force)?;
+    tx.commit()?;
+    Ok(version)
+}
+
+/// [`commit_entry`] inside the caller's transaction.
+pub(crate) fn commit_in(tx: &Connection, req: &CommitReq, force: bool) -> ApiResult<i64> {
     if !valid_path(&req.path) {
         return Err(ApiError::BadRequest(format!("path not allowed: {}", req.path)));
     }
@@ -519,7 +544,6 @@ pub(crate) fn commit_entry(conn: &mut Connection, req: &CommitReq, force: bool) 
     {
         return Err(ApiError::BadRequest("bad chunk list".into()));
     }
-    let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached("SELECT 1 FROM chunks WHERE hash = ?1")?;
         for c in &req.chunks {
@@ -529,7 +553,7 @@ pub(crate) fn commit_entry(conn: &mut Connection, req: &CommitReq, force: bool) 
         }
     }
     let key = path_key(&req.path);
-    let current = entry_by_key(&tx, &key)?;
+    let current = entry_by_key(tx, &key)?;
     match &current {
         Some(e) if !e.deleted => {
             if e.hash == req.hash && e.path == req.path {
@@ -550,9 +574,9 @@ pub(crate) fn commit_entry(conn: &mut Connection, req: &CommitReq, force: bool) 
         None => {}
     }
     if let Some(old) = &current {
-        archive(&tx, old)?;
+        archive(tx, old)?;
     }
-    let version = next_seq(&tx)?;
+    let version = next_seq(tx)?;
     tx.execute(
         "INSERT INTO files(key, path, version, deleted, size, mtime, hash, chunks)
          VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)
@@ -568,7 +592,7 @@ pub(crate) fn commit_entry(conn: &mut Connection, req: &CommitReq, force: bool) 
             serde_json::to_string(&req.chunks).unwrap_or_default()
         ],
     )?;
-    tx.commit()?;
+    dav::forget_empty_parents(tx, &key)?;
     Ok(version)
 }
 

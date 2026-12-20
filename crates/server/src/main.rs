@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use tide_server::{Server, router};
+use tide_server::{Server, dav, router};
 
 #[derive(Parser)]
 #[command(version, about = "tide sync server")]
@@ -27,6 +27,51 @@ enum Command {
     },
     /// Remove expired history and unreferenced chunks now, then exit.
     Gc,
+    /// Manage the passwords other apps use to reach files over WebDAV. Works
+    /// while the server runs; changes apply at once.
+    Dav {
+        #[command(subcommand)]
+        command: DavCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DavCommand {
+    /// Make a password for an app and print it (it cannot be shown again).
+    Add {
+        /// The user name the app logs in with: letters, digits, `-`, `_`, `.`.
+        name: String,
+        /// Give access to this folder only (default: everything).
+        #[arg(long, default_value = "")]
+        dir: String,
+        /// Allow reading only.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// List the passwords' names and what they give access to.
+    List,
+    /// Revoke an app's password.
+    Remove { name: String },
+}
+
+fn dav_command(data: &std::path::Path, command: DavCommand) -> anyhow::Result<()> {
+    let passwords = dav::Passwords::open(data)?;
+    match command {
+        DavCommand::Add { name, dir, read_only } => {
+            let password = passwords.add(&name, &dir, read_only)?;
+            println!("user:     {name}\npassword: {password}");
+        }
+        DavCommand::List => {
+            for p in passwords.list()? {
+                println!("{}\t/{}\t{}", p.name, p.dir, if p.read_only { "read-only" } else { "read-write" });
+            }
+        }
+        DavCommand::Remove { name } => {
+            anyhow::ensure!(passwords.remove(&name)?, "no password named {name}");
+            println!("removed {name}");
+        }
+    }
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -37,13 +82,20 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Serve { listen: "127.0.0.1:18130".into() });
+    // Apart from the server: opening that clears uploads in progress.
+    let command = match command {
+        Command::Dav { command } => return dav_command(&cli.data, command),
+        other => other,
+    };
     let token = std::fs::read_to_string(&cli.token_file)
         .with_context(|| format!("reading the token from {}", cli.token_file.display()))?
         .trim()
         .to_owned();
     let server = Server::open(&cli.data, token)?;
 
-    match cli.command.unwrap_or(Command::Serve { listen: "127.0.0.1:18130".into() }) {
+    match command {
+        Command::Dav { .. } => unreachable!("handled above"),
         Command::Gc => {
             let (n, bytes) = server.gc()?;
             println!("removed {n} chunks, {} MiB", bytes / (1024 * 1024));

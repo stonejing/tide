@@ -49,6 +49,7 @@ sudo cp deploy/tide-server.service /etc/systemd/system/ && sudo systemctl enable
 前面用 nginx 反向代理，模板见 `deploy/nginx-site.conf`。域名不要开 Cloudflare 代理，否则大文件上传会被它的请求大小上限拦下。
 
 - 网页端：`https://你的域名/`，用 `/etc/tide/token` 里的令牌登录。
+- WebDAV：`https://你的域名/dav/`，给其他程序读写文件用。每个程序用 `tide-server --data /srv/tide dav add 名字 [--dir 文件夹] [--read-only]` 单独发密码，`dav list` 查看，`dav remove 名字` 吊销；要用 `tide` 用户运行（`sudo -u tide`）。
 - 手动清理：`tide-server --data /srv/tide --token-file /etc/tide/token gc`
 
 ## 客户端
@@ -81,6 +82,8 @@ cargo test
 ```
 
 `crates/cloud/tests/ondemand.rs` 在真实的 Cloud Files API 上测试：占位符、打开时下载、释放空间、始终保留、服务器更新、本地编辑上传、删除。
+
+`crates/server/tests/dav.rs` 通过真实的 HTTP 测试 WebDAV：密码和权限范围、上传下载和断点读取、条件请求、文件夹、复制和移动、锁、属性。
 
 `crates/sync/tests/sync.rs` 会在进程内启动一个真实的服务端，用两个客户端各自的临时文件夹跑这些场景：双向同步、只上传改动的块、删除同步、冲突副本、编辑优先于删除、两边新建了内容相同的文件、文件夹被清空时的保护、错误的令牌、忽略临时文件和锁文件。
 
