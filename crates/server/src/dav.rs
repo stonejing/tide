@@ -1013,85 +1013,198 @@ fn destination(access: &Access, headers: &HeaderMap) -> ApiResult<String> {
 /// COPY and MOVE. File contents stay where they are: only the index changes.
 async fn transfer(s: &Arc<Server>, access: Access, from: String, headers: &HeaderMap, is_move: bool) -> ApiResult<Response> {
     let to = destination(&access, headers)?;
-    let overwrite = !text(headers, "overwrite").is_some_and(|v| v.eq_ignore_ascii_case("f"));
-    let shallow = !is_move && text(headers, "depth") == Some("0");
+    let how = How {
+        is_move,
+        overwrite: !text(headers, "overwrite").is_some_and(|v| v.eq_ignore_ascii_case("f")),
+        shallow: !is_move && text(headers, "depth") == Some("0"),
+    };
     let cond = Conditions::of(headers)?;
     let s2 = s.clone();
     let (last, created) = s
         .with_db(move |conn| {
             let tx = conn.transaction()?;
-            let Some(node) = find(&tx, &access, &from)? else { return fail(StatusCode::NOT_FOUND, "not found") };
-            let from = node.path().to_owned();
-            let (from_key, to_key) = (path_key(&from), path_key(&to));
-            if from_key == path_key(&access.dir) {
-                return fail(StatusCode::FORBIDDEN, "not possible on the root folder");
-            }
-            // Renaming `a` to `A` finds itself at the destination.
-            let recase = is_move && from_key == to_key && name_of(&from) != name_of(&to);
-            if from_key == to_key && !recase {
-                return fail(StatusCode::FORBIDDEN, "the source and the destination are the same");
-            }
-            if inside(&to_key, &from_key) || inside(&from_key, &to_key) {
-                return fail(StatusCode::FORBIDDEN, "one of the two contains the other");
-            }
-            let (to, there) = if recase {
-                (join(parent(&from), name_of(&to)), None)
-            } else {
-                let (canonical, there) = access.target(&tx, &to)?;
-                // The new name is spelled as asked, its folder as it is.
-                (join(parent(&canonical), name_of(&to)), there)
-            };
-            cond.check(&s2, &from, Some(&node))?;
-            if is_move {
-                s2.check_locks(&from, Touch::Tree, &cond.tokens)?;
-            }
-            s2.check_locks(&to, Touch::Tree, &cond.tokens)?;
-            if there.is_some() && !overwrite {
-                return fail(StatusCode::PRECONDITION_FAILED, "the destination exists");
-            }
-
-            let (files, dirs) = match &node {
-                Node::File(e) => (vec![e.clone()], Vec::new()),
-                Node::Dir { .. } if shallow => (Vec::new(), Vec::new()),
-                Node::Dir { .. } => (files_in(&tx, &from_key)?, empty_dirs_in(&tx, &from_key)?),
-            };
-            let mut last = 0;
-            if let Some(old) = &there {
-                // A file over a file becomes its next version instead.
-                if !matches!((old, &node), (Node::File(_), Node::File(_))) {
-                    last = remove_node(&tx, &access, old)?;
-                }
-            }
-            if is_move && !recase {
-                last = last.max(remove_node(&tx, &access, &node)?);
-            } else if recase {
-                let (a, b) = key_range(&from_key);
-                tx.execute("DELETE FROM dav_dirs WHERE key = ?1 OR (key > ?2 AND key < ?3)", [&from_key, &a, &b])?;
-            }
-            let depth = depth_of(&from);
-            let moved = |path: &str| join(&to, path[prefix(path, depth).len()..].trim_start_matches('/'));
-            if matches!(node, Node::Dir { .. }) && files.is_empty() && dirs.is_empty() {
-                keep_dir(&tx, &to)?;
-            }
-            for (path, _) in &dirs {
-                keep_dir(&tx, &moved(path))?;
-            }
-            for e in files {
-                let req = CommitReq { path: moved(&e.path), base_version: None, size: e.size, mtime: e.mtime, hash: e.hash, chunks: e.chunks };
-                last = last.max(commit_in(&tx, &req, true)?);
-            }
+            let done = transfer_in(&s2, &tx, &access, &from, &to, how, &cond)?;
             tx.commit()?;
             if is_move {
-                s2.drop_locks(&from);
+                s2.drop_locks(&done.from);
             }
-            if there.is_some() {
-                s2.drop_locks(&to);
+            if done.replaced {
+                s2.drop_locks(&done.to);
             }
-            Ok((last, there.is_none()))
+            Ok((done.last, !done.replaced))
         })
         .await?;
     s.publish(last);
     Ok(if created { StatusCode::CREATED } else { StatusCode::NO_CONTENT }.into_response())
+}
+
+#[derive(Clone, Copy)]
+struct How {
+    is_move: bool,
+    /// Replace what is at the destination.
+    overwrite: bool,
+    /// Copy a folder without what is in it.
+    shallow: bool,
+}
+
+struct Transferred {
+    /// Where it was and where it is now, spelled as stored.
+    from: String,
+    to: String,
+    /// Something was at the destination.
+    replaced: bool,
+    last: i64,
+}
+
+/// A copy or move inside the caller's transaction.
+fn transfer_in(s: &Server, tx: &Connection, access: &Access, from: &str, to: &str, how: How, cond: &Conditions) -> ApiResult<Transferred> {
+    let How { is_move, overwrite, shallow } = how;
+    let Some(node) = find(tx, access, from)? else { return fail(StatusCode::NOT_FOUND, "not found") };
+    let from = node.path().to_owned();
+    let (from_key, to_key) = (path_key(&from), path_key(to));
+    if from_key == path_key(&access.dir) {
+        return fail(StatusCode::FORBIDDEN, "not possible on the root folder");
+    }
+    // Renaming `a` to `A` finds itself at the destination.
+    let recase = is_move && from_key == to_key && name_of(&from) != name_of(to);
+    if from_key == to_key && !recase {
+        return fail(StatusCode::FORBIDDEN, "the source and the destination are the same");
+    }
+    if inside(&to_key, &from_key) || inside(&from_key, &to_key) {
+        return fail(StatusCode::FORBIDDEN, "one of the two contains the other");
+    }
+    let (to, there) = if recase {
+        (join(parent(&from), name_of(to)), None)
+    } else {
+        let (canonical, there) = access.target(tx, to)?;
+        // The new name is spelled as asked, its folder as it is.
+        (join(parent(&canonical), name_of(to)), there)
+    };
+    cond.check(s, &from, Some(&node))?;
+    if is_move {
+        s.check_locks(&from, Touch::Tree, &cond.tokens)?;
+    }
+    s.check_locks(&to, Touch::Tree, &cond.tokens)?;
+    if there.is_some() && !overwrite {
+        return fail(StatusCode::PRECONDITION_FAILED, "the destination exists");
+    }
+
+    let (files, dirs) = match &node {
+        Node::File(e) => (vec![e.clone()], Vec::new()),
+        Node::Dir { .. } if shallow => (Vec::new(), Vec::new()),
+        Node::Dir { .. } => (files_in(tx, &from_key)?, empty_dirs_in(tx, &from_key)?),
+    };
+    let mut last = 0;
+    if let Some(old) = &there {
+        // A file over a file becomes its next version instead.
+        if !matches!((old, &node), (Node::File(_), Node::File(_))) {
+            last = remove_node(tx, access, old)?;
+        }
+    }
+    if is_move && !recase {
+        last = last.max(remove_node(tx, access, &node)?);
+    } else if recase {
+        let (a, b) = key_range(&from_key);
+        tx.execute("DELETE FROM dav_dirs WHERE key = ?1 OR (key > ?2 AND key < ?3)", [&from_key, &a, &b])?;
+    }
+    let depth = depth_of(&from);
+    let moved = |path: &str| join(&to, path[prefix(path, depth).len()..].trim_start_matches('/'));
+    if matches!(node, Node::Dir { .. }) && files.is_empty() && dirs.is_empty() {
+        keep_dir(tx, &to)?;
+    }
+    for (path, _) in &dirs {
+        keep_dir(tx, &moved(path))?;
+    }
+    for e in files {
+        let req = CommitReq { path: moved(&e.path), base_version: None, size: e.size, mtime: e.mtime, hash: e.hash, chunks: e.chunks };
+        last = last.max(commit_in(tx, &req, true)?);
+    }
+    Ok(Transferred { from, to, replaced: there.is_some(), last })
+}
+
+// ---- For the web page ----
+//
+// The web page works on the whole tree with the main token, through the same
+// folders, moves and locks as WebDAV. Its messages are for people.
+
+const EVERYTHING: Access = Access { dir: String::new(), read_only: false };
+
+fn no_conditions() -> Conditions {
+    Conditions { tokens: Vec::new(), if_header: None, if_match: None, if_none_match: None }
+}
+
+/// The page's own message for an error of the shared code.
+fn for_people(e: ApiError) -> ApiError {
+    let ApiError::Status(code, message) = e else { return e };
+    let said = match message {
+        "not found" => "找不到它，可能已被删除或移走",
+        "the parent folder does not exist" => "目标文件夹不存在",
+        "the destination exists" => "那里已经有同名的文件或文件夹",
+        "one of the two contains the other" => "不能把文件夹移到它自己里面",
+        "the source and the destination are the same" => "位置和名字都没有变",
+        "not possible on the root folder" => "不能对最外层文件夹这样做",
+        "locked by another program" => "它正被其他程序（WebDAV）锁定，稍后再试",
+        m => m,
+    };
+    ApiError::Status(code, said)
+}
+
+/// A new empty folder at `path`; its parent must exist.
+pub(crate) fn make_dir(s: &Server, tx: &Connection, path: &str) -> ApiResult<String> {
+    (|| {
+        if find(tx, &EVERYTHING, path)?.is_some() {
+            return fail(StatusCode::CONFLICT, "the destination exists");
+        }
+        let (path, _) = EVERYTHING.target(tx, path)?;
+        s.check_locks(&path, Touch::Tree, &[])?;
+        keep_dir(tx, &path)?;
+        Ok(path)
+    })()
+    .map_err(for_people)
+}
+
+/// Moves or renames a file or folder; nothing is replaced. The last version.
+pub(crate) fn move_path(s: &Server, tx: &Connection, from: &str, to: &str) -> ApiResult<i64> {
+    let how = How { is_move: true, overwrite: false, shallow: false };
+    let done = transfer_in(s, tx, &EVERYTHING, from, to, how, &no_conditions()).map_err(|e| match e {
+        ApiError::Status(StatusCode::PRECONDITION_FAILED, m) => for_people(ApiError::Status(StatusCode::CONFLICT, m)),
+        e => for_people(e),
+    })?;
+    Ok(done.last)
+}
+
+/// Removes a file, or a folder with all in it (`dir`). The files removed and
+/// the last version; nothing removed if it is not there.
+pub(crate) fn remove_path(s: &Server, tx: &Connection, path: &str, dir: bool) -> ApiResult<(u64, i64)> {
+    let node = match find(tx, &EVERYTHING, path)? {
+        Some(n @ Node::Dir { .. }) if dir => n,
+        Some(n @ Node::File(_)) if !dir => n,
+        _ => return Ok((0, 0)),
+    };
+    let path = node.path().to_owned();
+    s.check_locks(&path, Touch::Tree, &[]).map_err(for_people)?;
+    let files = match &node {
+        Node::File(_) => 1,
+        Node::Dir { .. } => files_in(tx, &path_key(&path))?.len() as u64,
+    };
+    let last = remove_node(tx, &EVERYTHING, &node)?;
+    Ok((files, last))
+}
+
+/// Is there a folder at `path`?
+pub(crate) fn is_dir(conn: &Connection, path: &str) -> ApiResult<bool> {
+    Ok(matches!(find(conn, &EVERYTHING, path)?, Some(Node::Dir { .. })))
+}
+
+/// The names of the empty folders kept right inside `dir`, with their dates.
+pub(crate) fn empty_children(conn: &Connection, dir: &str) -> ApiResult<Vec<(String, i64)>> {
+    let depth = depth_of(dir);
+    let key = path_key(dir);
+    Ok(empty_dirs_in(conn, &key)?
+        .into_iter()
+        .filter(|(p, _)| path_key(p) != key)
+        .map(|(p, created)| (name_of(prefix(&p, depth + 1)).to_owned(), created))
+        .collect())
 }
 
 /// Properties cannot be set. Windows sets its own after every upload and

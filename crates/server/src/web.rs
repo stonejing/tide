@@ -1,5 +1,6 @@
 //! The web UI: a single embedded page, and the endpoints it uses beyond the
-//! sync API (browse, download, upload, delete, history, trash).
+//! sync API: browse, download, upload, new folders, move and rename, delete,
+//! history, trash.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -18,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use tide_proto::*;
 use tokio::io::AsyncWriteExt;
 
-use crate::dav::serve;
-use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, tombstone, ts};
+use crate::dav::{self, serve};
+use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, ts};
 
 const INDEX: &str = include_str!("../web/index.html");
 /// hls.js 1.7.5 (Apache-2.0, see web/hls.LICENSE), which plays TS videos.
@@ -39,6 +40,8 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         .route("/api/playlist", get(playlist))
         .route("/api/upload", put(upload))
         .route("/api/remove", post(remove))
+        .route("/api/mkdir", post(mkdir))
+        .route("/api/move", post(move_to))
         .route("/api/history", get(history))
         .route("/api/restore", post(restore))
         .route("/api/trash", get(trash))
@@ -202,6 +205,10 @@ async fn list(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<
                 None => files.push(FileItem { name: rest.to_owned(), path: e.path.clone(), size: e.size, mtime: e.mtime, version: e.version }),
             }
         }
+        // Empty folders made here or through WebDAV.
+        for (name, created) in dav::empty_children(conn, &dir)? {
+            folders.entry(name.clone()).or_insert(Folder { name, mtime: created, ..Default::default() });
+        }
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         Ok(Json(Listing { dir, folders: folders.into_values().collect(), files }))
     })
@@ -350,6 +357,10 @@ struct UploadQuery {
     path: String,
     /// The file's modification time, Unix ms.
     mtime: Option<i64>,
+    /// The version this was edited from: refused (409) if the file has
+    /// changed since. `0`: refused if there is a file. Without it, whatever
+    /// is there is replaced.
+    base: Option<i64>,
 }
 
 /// `PUT /api/upload?path=..`: the body is the whole file. It is spooled to
@@ -366,9 +377,34 @@ async fn upload(
     if !valid_path(&path) {
         return Err(ApiError::BadRequest(format!("this name cannot be synced to Windows: {path}")));
     }
+    let folder = |conn: &rusqlite::Connection, path: &str| -> ApiResult<()> {
+        if dav::is_dir(conn, path)? {
+            return Err(ApiError::Status(StatusCode::CONFLICT, "这里已经有同名的文件夹"));
+        }
+        Ok(())
+    };
+    let p = path.clone();
+    s.with_db(move |conn| folder(conn, &p)).await?;
     let content = s.ingest(body).await?;
     let mtime = q.mtime.unwrap_or_else(now_ms);
-    let version = s.with_db(move |conn| commit_entry(conn, &content.commit_as(path, mtime), true)).await?;
+    let version = s
+        .with_db(move |conn| {
+            folder(conn, &path)?;
+            let mut commit = content.commit_as(path, mtime);
+            match q.base {
+                None => commit_entry(conn, &commit, true),
+                // A new file, also where one was deleted.
+                Some(0) => match entry_by_key(conn, &path_key(&commit.path))? {
+                    Some(e) if !e.deleted => Err(ApiError::Conflict(Some(e))),
+                    _ => commit_entry(conn, &commit, true),
+                },
+                Some(base) => {
+                    commit.base_version = Some(base);
+                    commit_entry(conn, &commit, false)
+                }
+            }
+        })
+        .await?;
     s.publish(version);
     Ok(Json(CommitResp { version }))
 }
@@ -494,26 +530,84 @@ async fn remove(State(s): State<Arc<Server>>, headers: HeaderMap, Json(req): Jso
     if path.is_empty() {
         return Err(ApiError::BadRequest("refusing to remove everything".into()));
     }
+    let s2 = s.clone();
     let (removed, last) = s
         .with_db(move |conn| {
             let tx = conn.transaction()?;
-            let doomed = if req.dir {
-                files_under(&tx, &path)?
-            } else {
-                entry_by_key(&tx, &path_key(&path))?.filter(|e| !e.deleted).into_iter().collect()
-            };
-            let mut last = 0;
-            for e in &doomed {
-                last = tombstone(&tx, e)?;
-            }
+            let done = dav::remove_path(&s2, &tx, &path, req.dir)?;
             tx.commit()?;
-            Ok((doomed.len() as u64, last))
+            Ok(done)
         })
         .await?;
     if removed > 0 {
         s.publish(last);
     }
     Ok(Json(Removed { removed }))
+}
+
+#[derive(Deserialize)]
+struct MkdirReq {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct Made {
+    /// The new folder, spelled as its parent is.
+    path: String,
+}
+
+/// `POST /api/mkdir`: an empty folder. It shows here and over WebDAV; the
+/// sync clients see it once a file is in it.
+async fn mkdir(State(s): State<Arc<Server>>, headers: HeaderMap, Json(req): Json<MkdirReq>) -> ApiResult<Json<Made>> {
+    s.check(&headers)?;
+    let path = clean_name(&req.path)?;
+    let s2 = s.clone();
+    let path = s
+        .with_db(move |conn| {
+            let tx = conn.transaction()?;
+            let path = dav::make_dir(&s2, &tx, &path)?;
+            tx.commit()?;
+            Ok(path)
+        })
+        .await?;
+    Ok(Json(Made { path }))
+}
+
+#[derive(Deserialize)]
+struct MoveReq {
+    from: String,
+    to: String,
+}
+
+/// `POST /api/move`: moves or renames a file or a folder with all in it.
+/// Nothing at the destination is replaced. The files keep their history at
+/// the old path; the sync clients see deletions there and new files here.
+async fn move_to(State(s): State<Arc<Server>>, headers: HeaderMap, Json(req): Json<MoveReq>) -> ApiResult<Json<CommitResp>> {
+    s.check(&headers)?;
+    let (from, to) = (clean_dir(&req.from)?, clean_name(&req.to)?);
+    if from.is_empty() {
+        return Err(ApiError::BadRequest("不能移动最外层文件夹".into()));
+    }
+    let s2 = s.clone();
+    let version = s
+        .with_db(move |conn| {
+            let tx = conn.transaction()?;
+            let last = dav::move_path(&s2, &tx, &from, &to)?;
+            tx.commit()?;
+            Ok(last)
+        })
+        .await?;
+    s.publish(version);
+    Ok(Json(CommitResp { version }))
+}
+
+/// A path for something new: not the root, and a name Windows accepts.
+fn clean_name(path: &str) -> ApiResult<String> {
+    let path = path.trim_matches('/');
+    if path.is_empty() || !valid_path(path) {
+        return Err(ApiError::BadRequest(format!("Windows 不允许这样的名字：{path}")));
+    }
+    Ok(path.to_owned())
 }
 
 #[derive(Serialize)]
@@ -601,6 +695,8 @@ async fn trash(State(s): State<Arc<Server>>, headers: HeaderMap) -> ApiResult<Js
              FROM files f JOIN history h ON h.path = f.path
              WHERE f.deleted = 1
                AND h.version = (SELECT max(version) FROM history WHERE path = f.path)
+               -- Not what a move or rename left behind: that is still there.
+               AND NOT EXISTS (SELECT 1 FROM files l WHERE l.deleted = 0 AND l.hash = h.hash)
              ORDER BY h.replaced_at DESC LIMIT 2000",
         )?;
         let rows = stmt.query_map([], |r| {

@@ -1,6 +1,6 @@
 # Tide
 
-超轻量的增量同步盘：Linux 服务端 + Windows 客户端，全部用 Rust 写。思路和坚果云、Seafile、OneDrive 一样：本地有一个同步文件夹，改动会自动双向同步；另外附带一个网页端，用来浏览、上传、下载、找回文件。
+超轻量的增量同步盘：Linux 服务端 + Windows 客户端，全部用 Rust 写。思路和坚果云、Seafile、OneDrive 一样：本地有一个同步文件夹，改动会自动双向同步；另外附带一个网页端，用来浏览、上传、下载、新建、重命名、移动、编辑、删除和找回文件。
 
 [![CI](https://github.com/stonejing/tide/actions/workflows/ci.yml/badge.svg)](https://github.com/stonejing/tide/actions/workflows/ci.yml)
 
@@ -86,6 +86,8 @@ cargo test
 `crates/cloud/tests/ondemand.rs` 在真实的 Cloud Files API 上测试：占位符、打开时下载、释放空间、始终保留、服务器更新、本地编辑上传、删除。
 
 `crates/server/tests/dav.rs` 通过真实的 HTTP 测试 WebDAV：密码和权限范围、上传下载和断点读取、条件请求、文件夹、复制和移动、锁、属性。
+
+`crates/server/tests/web.rs` 测试网页端的文件操作：新建文件夹、新建和编辑文件（编辑期间被别处改过时拒绝保存）、重命名和移动、删除、回收站。
 
 `crates/sync/tests/sync.rs` 会在进程内启动一个真实的服务端，用两个客户端各自的临时文件夹跑这些场景：双向同步、只上传改动的块、删除同步、冲突副本、编辑优先于删除、两边新建了内容相同的文件、文件夹被清空时的保护、错误的令牌、忽略临时文件和锁文件。
 

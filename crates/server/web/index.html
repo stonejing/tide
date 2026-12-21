@@ -26,6 +26,8 @@ button { cursor: pointer; border: 1px solid var(--line); background: var(--panel
 button:hover { background: var(--hover); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.primary:hover { filter: brightness(1.08); }
+button:disabled, button:disabled:hover { opacity: .45; cursor: default; filter: none; background: var(--panel); }
+button.primary:disabled, button.primary:disabled:hover { background: var(--accent); }
 button.link { border: none; background: none; padding: 2px 6px; color: var(--muted); }
 button.link:hover { color: var(--accent); background: none; }
 button.danger:hover { color: var(--danger); }
@@ -140,6 +142,37 @@ a.btn.primary { background: var(--accent); border-color: var(--accent); color: #
 .md th { background: var(--hover); color: var(--text); text-transform: none; letter-spacing: 0; font-size: 14px; }
 .md tr:hover { background: none; }
 @media (max-width: 640px) { .md { padding: 16px; } }
+
+/* row menu */
+.menu { position: fixed; z-index: 40; min-width: 150px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); padding: 4px; }
+.menu button { display: block; width: 100%; text-align: left; border: none; background: none; border-radius: 6px; padding: 7px 12px; }
+.menu button:hover { background: var(--hover); }
+.menu button.danger { color: var(--danger); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+button.more { font-weight: 700; letter-spacing: 1px; }
+
+/* name dialog, folder picker */
+dialog.small { width: min(420px, calc(100vw - 32px)); }
+dialog form.body { padding: 16px 18px; }
+dialog form.body input { width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+dialog .foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding: 12px 18px; border-top: 1px solid var(--line); }
+dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.err-line { color: var(--danger); min-height: 1.4em; margin-top: 6px; font-size: 13px; }
+.pick { list-style: none; margin: 0; padding: 4px 0; min-height: 200px; }
+.pick li { padding: 7px 18px; display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.pick li:hover { background: var(--hover); }
+.pick li.off { opacity: .4; cursor: default; }
+.pick li.off:hover { background: none; }
+.pick-crumbs { padding: 10px 18px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 2px; }
+.pick-crumbs a { color: var(--text); text-decoration: none; padding: 1px 5px; border-radius: 5px; cursor: pointer; }
+.pick-crumbs a:hover { background: var(--hover); }
+.pick-crumbs span { color: var(--muted); }
+
+/* editor */
+.editor { width: 100%; height: 100%; border: 0; resize: none; outline: none; display: block; padding: 16px 20px; background: var(--panel); color: var(--text);
+  white-space: pre; overflow: auto; tab-size: 4; font: 13px/1.6 ui-monospace, "Cascadia Code", Consolas, "Microsoft YaHei Mono", monospace; }
+.editor.wrap { white-space: pre-wrap; }
+.dirty { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 6px; }
 @media (max-width: 640px) {
   .hide-sm { display: none; }
   .tabs { margin-left: 0; }
@@ -185,6 +218,8 @@ a.btn.primary { background: var(--accent); border-color: var(--accent); color: #
         <input class="filter" id="filter" placeholder="筛选当前文件夹">
         <button id="upFiles" class="primary">上传文件</button>
         <button id="upFolder">上传文件夹</button>
+        <button id="newFolder">新建文件夹</button>
+        <button id="newFile">新建文件</button>
         <input type="file" id="pickFiles" multiple hidden>
         <input type="file" id="pickFolder" webkitdirectory hidden>
       </div>
@@ -221,11 +256,30 @@ a.btn.primary { background: var(--accent); border-color: var(--accent); color: #
   <div class="body"><table><thead><tr><th>版本</th><th class="num">大小</th><th class="num">修改时间</th><th></th></tr></thead><tbody id="histRows"></tbody></table><p style="margin:8px 0 0;font-size:12px;color:var(--muted)">每个文件保留最近 10 个历史版本</p></div>
 </dialog>
 
+<dialog id="ask" class="small">
+  <div class="head"><b id="askTitle"></b></div>
+  <form class="body" id="askForm" method="dialog">
+    <input id="askInput" autocomplete="off" spellcheck="false">
+    <div class="err-line" id="askErr"></div>
+  </form>
+  <div class="foot"><button class="link" id="askCancel">取消</button><button class="primary" id="askOk">确定</button></div>
+</dialog>
+
+<dialog id="picker" class="small">
+  <div class="head"><b id="pickTitle"></b><button class="link" id="pickClose">取消</button></div>
+  <nav class="pick-crumbs" id="pickCrumbs"></nav>
+  <div class="body"><ul class="pick" id="pickList"></ul></div>
+  <div class="foot"><span class="note" id="pickNote"></span><button id="pickNew">新建文件夹</button><button class="primary" id="pickOk">移到这里</button></div>
+</dialog>
+
 <dialog id="viewer" class="viewer">
   <div class="head"><b id="vTitle"></b>
     <a class="link" id="vNewTab" target="_blank" rel="noopener">新标签页打开</a>
     <a class="link" id="vDownload" download>下载</a>
     <button class="link" id="vHist">历史</button>
+    <button class="link" id="vEdit">编辑</button>
+    <button class="link hidden" id="vDiscard">放弃修改</button>
+    <button class="primary hidden" id="vSave">保存</button>
     <button class="link" id="vClose">关闭</button></div>
   <div class="body" id="vBody"></div>
 </dialog>
@@ -258,9 +312,9 @@ async function api(path, opts = {}) {
     headers: opts.body && typeof opts.body === "string" ? { "Content-Type": "application/json", ...(opts.headers || {}) } : opts.headers });
   if (res.status === 401) { showLogin(); throw new Error("需要登录"); }
   if (!res.ok) {
-    let msg = res.statusText;
+    let msg = res.statusText || "出错了（" + res.status + "）";
     try { msg = (await res.json()).error || msg; } catch {}
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return res.status === 204 ? null : res.json();
 }
@@ -310,35 +364,191 @@ function render() {
   let html = "";
   for (const f of listing.folders.filter((f) => match(f.name))) {
     html += `<tr><td class="name"><a href="#/${encodeURIComponent(sub(f.name))}"><svg class="ico"><use href="#i-folder"/></svg><span>${esc(f.name)}</span></a></td>
-      <td class="num hide-sm">${f.files} 个文件 · ${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
-      <td class="acts"><button class="link danger" data-rmdir="${esc(sub(f.name))}">删除</button></td></tr>`;
+      <td class="num hide-sm">${f.files ? `${f.files} 个文件 · ${size(f.size)}` : "空文件夹"}</td><td class="num hide-sm">${when(f.mtime)}</td>
+      <td class="acts"><button class="link more" data-menu="dir" data-path="${esc(sub(f.name))}" title="更多操作">⋯</button></td></tr>`;
   }
   for (const f of listing.files.filter((f) => match(f.name))) {
     html += `<tr><td class="name"><a href="${fileUrl(f.path, "&inline=1")}" data-view="${esc(f.path)}" data-size="${f.size}"><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
       <td class="num hide-sm">${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
-      <td class="acts"><a class="link-a" href="${fileUrl(f.path)}" download>下载</a><button class="link" data-hist="${esc(f.path)}">历史</button><button class="link danger" data-rm="${esc(f.path)}">删除</button></td></tr>`;
+      <td class="acts"><a class="link-a" href="${fileUrl(f.path)}" download>下载</a><button class="link more" data-menu="file" data-path="${esc(f.path)}" title="更多操作">⋯</button></td></tr>`;
   }
   $("rows").innerHTML = html;
   $("empty").classList.toggle("hidden", html !== "");
 }
 
-$("rows").onclick = async (e) => {
+$("rows").onclick = (e) => {
   const v = e.target.closest("a[data-view]");
   if (v && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); preview(v.dataset.view, +v.dataset.size); return; }
-  const b = e.target.closest("button"); if (!b) return;
-  if (b.dataset.hist) showHistory(b.dataset.hist);
-  if (b.dataset.rm && confirm(`删除「${b.dataset.rm}」？\n可以在回收站里恢复。`)) {
-    await api("/api/remove", { method: "POST", body: JSON.stringify({ path: b.dataset.rm }) }).catch((e) => toast(e.message));
-    load();
-  }
-  if (b.dataset.rmdir) {
-    const f = listing.folders.find((f) => (dir ? dir + "/" : "") + f.name === b.dataset.rmdir);
-    if (!confirm(`删除文件夹「${b.dataset.rmdir}」里的 ${f ? f.files : ""} 个文件？\n可以在回收站里恢复。`)) return;
-    const r = await api("/api/remove", { method: "POST", body: JSON.stringify({ path: b.dataset.rmdir, dir: true }) }).catch((e) => toast(e.message));
-    if (r) toast(`已删除 ${r.removed} 个文件`);
-    load();
-  }
+  const b = e.target.closest("button[data-menu]");
+  if (b) { e.stopPropagation(); rowMenu(b, b.dataset.path, b.dataset.menu === "dir"); }
 };
+
+// ---- file operations ----
+const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+const nameOf = (p) => p.split("/").pop();
+const join = (d, n) => (d ? d + "/" : "") + n;
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
+// What Windows refuses in a name (the server checks too).
+function badName(n) {
+  if (!n) return "名字不能为空";
+  if (/[\\/:*?"<>|\u0000-\u001f]/.test(n)) return "名字里不能有 \\ / : * ? \" < > | 这些字符";
+  if (/[. ]$/.test(n)) return "名字不能以空格或点结尾";
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(n)) return "这是 Windows 保留的名字";
+  return "";
+}
+const taken = (n) => [...listing.folders, ...listing.files].some((f) => f.name.toLowerCase() === n.toLowerCase());
+
+// Asks for a name; resolves to it, or null. `check` returns an error or "".
+function ask(title, value, okText, check = () => "") {
+  return new Promise((done) => {
+    const input = $("askInput"), err = $("askErr");
+    $("askTitle").textContent = title; $("askOk").textContent = okText;
+    input.value = value; err.textContent = "";
+    $("ask").showModal();
+    // The name without its extension, ready to type over.
+    const dot = value.lastIndexOf(".");
+    input.focus(); input.setSelectionRange(0, dot > 0 ? dot : value.length);
+    const finish = (v) => { $("ask").onclose = null; $("ask").close(); done(v); };
+    const ok = () => {
+      const v = input.value.trim();
+      const why = badName(v) || check(v);
+      if (why) { err.textContent = why; return; }
+      finish(v);
+    };
+    $("askForm").onsubmit = (e) => { e.preventDefault(); ok(); };
+    $("askOk").onclick = ok;
+    $("askCancel").onclick = () => finish(null);
+    $("ask").onclose = () => done(null); // Esc
+    input.oninput = () => { err.textContent = ""; };
+  });
+}
+
+let menuEl = null;
+function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
+document.addEventListener("click", closeMenu);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+window.addEventListener("scroll", closeMenu, true);
+
+function rowMenu(button, path, isDir) {
+  closeMenu();
+  const items = isDir
+    ? [["open", "打开"], ["rename", "重命名"], ["move", "移动到…"], "-", ["rm", "删除", "danger"]]
+    : [["view", "预览"], ...(kindOf(path) === "text" || kindOf(path) === "md" ? [["edit", "编辑"]] : []),
+       ["rename", "重命名"], ["move", "移动到…"], ["hist", "历史版本"], "-", ["rm", "删除", "danger"]];
+  const m = menuEl = document.createElement("div");
+  m.className = "menu";
+  m.innerHTML = items.map((it) => (it === "-" ? "<hr>" : `<button data-act="${it[0]}" class="${it[2] || ""}">${it[1]}</button>`)).join("");
+  document.body.append(m);
+  const r = button.getBoundingClientRect();
+  const top = r.bottom + m.offsetHeight + 8 > innerHeight ? r.top - m.offsetHeight - 4 : r.bottom + 4;
+  m.style.top = Math.max(8, top) + "px";
+  m.style.left = Math.max(8, Math.min(r.right - m.offsetWidth, innerWidth - m.offsetWidth - 8)) + "px";
+  m.onclick = (e) => {
+    const b = e.target.closest("button[data-act]"); if (!b) return;
+    closeMenu();
+    const act = b.dataset.act;
+    if (act === "open") location.hash = "#/" + encodeURIComponent(path);
+    if (act === "view") preview(path, listing.files.find((f) => f.path === path)?.size || 0);
+    if (act === "edit") preview(path, listing.files.find((f) => f.path === path)?.size || 0, true);
+    if (act === "hist") showHistory(path);
+    if (act === "rename") rename(path, isDir);
+    if (act === "move") moveTo(path, isDir);
+    if (act === "rm") remove(path, isDir);
+  };
+}
+
+async function rename(path, isDir) {
+  const old = nameOf(path);
+  const name = await ask(isDir ? "重命名文件夹" : "重命名文件", old, "重命名",
+    (n) => (n !== old && n.toLowerCase() !== old.toLowerCase() && taken(n) ? "这里已经有同名的文件或文件夹" : ""));
+  if (name === null || name === old) return;
+  try { await post("/api/move", { from: path, to: join(parentOf(path), name) }); toast("已重命名为「" + name + "」"); }
+  catch (e) { toast(e.message); }
+  load();
+}
+
+async function remove(path, isDir) {
+  if (isDir) {
+    const f = listing.folders.find((f) => join(dir, f.name) === path);
+    const what = f && f.files ? `和里面的 ${f.files} 个文件` : "";
+    if (!confirm(`删除文件夹「${path}」${what}？\n文件可以在回收站里恢复。`)) return;
+  } else if (!confirm(`删除「${path}」？\n可以在回收站里恢复。`)) return;
+  try {
+    const r = await post("/api/remove", { path, dir: isDir });
+    toast(isDir ? (r.removed ? `已删除，${r.removed} 个文件移到了回收站` : "已删除") : "已删除");
+  } catch (e) { toast(e.message); }
+  load();
+}
+
+$("newFolder").onclick = async () => {
+  const name = await ask("新建文件夹", "新建文件夹", "新建", (n) => (taken(n) ? "这里已经有同名的文件或文件夹" : ""));
+  if (name === null) return;
+  try { await post("/api/mkdir", { path: join(dir, name) }); } catch (e) { toast(e.message); }
+  load();
+};
+
+$("newFile").onclick = async () => {
+  const name = await ask("新建文件", "新建文本.txt", "新建", (n) => (taken(n) ? "这里已经有同名的文件或文件夹" : ""));
+  if (name === null) return;
+  const path = join(dir, name);
+  try {
+    // Fails if something has taken the name meanwhile.
+    await api(`/api/upload?path=${encodeURIComponent(path)}&base=0`, { method: "PUT", body: new Blob([]) });
+  } catch (e) { toast(e.status === 409 ? "这里已经有同名的文件或文件夹" : e.message); return; }
+  await load();
+  if (kindOf(path) === "text" || kindOf(path) === "md") preview(path, 0, true);
+};
+
+// ---- move: pick a folder ----
+let pick = { from: "", isDir: false, at: "", done: null };
+async function moveTo(path, isDir) {
+  pick = { from: path, isDir, at: parentOf(path) };
+  $("pickTitle").textContent = `把「${nameOf(path)}」移动到`;
+  $("picker").showModal();
+  pickLoad();
+}
+async function pickLoad() {
+  const at = pick.at, parts = at ? at.split("/") : [];
+  $("pickCrumbs").innerHTML = `<a data-at="">全部文件</a>` + parts.map((p, i) => `<span>/</span><a data-at="${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</a>`).join("");
+  $("pickList").innerHTML = `<li class="off">加载中…</li>`;
+  let l;
+  try { l = await api("/api/list?dir=" + encodeURIComponent(at)); } catch (e) { toast(e.message); return; }
+  if (at !== pick.at) return;
+  // Not into itself.
+  const inside = (p) => pick.isDir && (p === pick.from || p.startsWith(pick.from + "/"));
+  $("pickList").innerHTML = l.folders.map((f) => {
+    const p = join(at, f.name);
+    return `<li class="${inside(p) ? "off" : ""}" data-at="${esc(p)}"><svg class="ico"><use href="#i-folder"/></svg>${esc(f.name)}</li>`;
+  }).join("") || `<li class="off">没有子文件夹</li>`;
+  const here = at === parentOf(pick.from), into = inside(at);
+  const clash = !here && [...l.folders, ...l.files].some((f) => f.name.toLowerCase() === nameOf(pick.from).toLowerCase());
+  $("pickOk").disabled = here || into || clash;
+  $("pickNote").textContent = here ? "它已经在这个文件夹里" : into ? "不能移到它自己里面" : clash ? "这里已经有同名的文件或文件夹" : "移到：" + (at || "全部文件");
+  pick.names = [...l.folders, ...l.files].map((f) => f.name);
+}
+const pickGo = (e) => {
+  const el = e.target.closest("[data-at]");
+  if (el && !el.classList.contains("off")) { pick.at = el.dataset.at; pickLoad(); }
+};
+$("pickList").onclick = pickGo;
+$("pickCrumbs").onclick = pickGo;
+$("pickClose").onclick = () => $("picker").close();
+$("pickNew").onclick = async () => {
+  const names = pick.names || [];
+  $("picker").close();
+  const name = await ask("新建文件夹", "新建文件夹", "新建", (n) => (names.some((x) => x.toLowerCase() === n.toLowerCase()) ? "这里已经有同名的文件或文件夹" : ""));
+  $("picker").showModal();
+  if (name === null) return;
+  try { const r = await post("/api/mkdir", { path: join(pick.at, name) }); pick.at = r.path; } catch (e) { toast(e.message); }
+  pickLoad();
+};
+$("pickOk").onclick = async () => {
+  const to = join(pick.at, nameOf(pick.from));
+  try { await post("/api/move", { from: pick.from, to }); toast("已移动到「" + (pick.at || "全部文件") + "」"); $("picker").close(); }
+  catch (e) { toast(e.message); }
+  load();
+};
+
 $("filter").oninput = render;
 window.onhashchange = () => { $("filter").value = ""; load(); };
 
@@ -587,13 +797,16 @@ async function playTs(path, current) {
 }
 
 let previews = 0;
-async function preview(path, bytes) {
+async function preview(path, bytes, edit = false) {
+  if (!leaveEditor()) return;
+  editing = null; editMode(false);
   const kind = kindOf(path);
   const turn = ++previews;
   const current = () => turn === previews && viewing === path; // Not closed, no other file opened.
   stopMedia();
   viewing = path;
   $("vNewTab").classList.remove("hidden");
+  $("vEdit").classList.toggle("hidden", kind !== "text" && kind !== "md");
   const name = path.split("/").pop();
   $("vTitle").textContent = name;
   $("vTitle").title = path;
@@ -604,6 +817,7 @@ async function preview(path, bytes) {
   body.scrollTop = 0;
   if (!$("viewer").open) $("viewer").showModal();
   const url = fileUrl(path, "&inline=1");
+  if (edit) { startEditing(); return; }
   if (!kind) {
     body.innerHTML = `<div class="empty">这种文件不能在网页里预览。<br><br><a class="btn primary" href="${fileUrl(path)}" download>下载 ${esc(name)}</a></div>`;
     return;
@@ -644,8 +858,106 @@ async function preview(path, bytes) {
   }
 }
 
-$("vClose").onclick = () => $("viewer").close();
-$("viewer").addEventListener("close", () => { stopMedia(); viewing = null; $("vBody").innerHTML = ""; });
+$("vClose").onclick = () => { if (leaveEditor()) $("viewer").close(); };
+$("viewer").addEventListener("cancel", (e) => { if (!leaveEditor()) e.preventDefault(); }); // Esc
+$("viewer").addEventListener("close", () => { stopMedia(); editing = null; editMode(false); viewing = null; $("vBody").innerHTML = ""; });
+
+// ---- editing text files ----
+// The text of one version is edited and saved as the next one. If the file
+// changed meanwhile (another computer, a sync client), saving says so
+// instead of replacing that change.
+let editing = null; // { path, version, text, wasUtf8 }
+const dirty = () => editing && $("vBody").querySelector("textarea")?.value !== editing.text;
+function leaveEditor() {
+  if (!dirty()) return true;
+  return confirm("还有修改没保存，确定放弃吗？");
+}
+function editMode(on) {
+  $("vEdit").classList.toggle("hidden", on);
+  $("vHist").classList.toggle("hidden", on);
+  $("vDiscard").classList.toggle("hidden", !on);
+  $("vSave").classList.toggle("hidden", !on);
+  $("vSave").disabled = false;
+  $("vTitle").querySelector(".dirty")?.remove();
+}
+async function startEditing() {
+  const path = viewing, body = $("vBody");
+  stopMedia();
+  body.className = "body flush";
+  body.innerHTML = `<div class="empty">加载中…</div>`;
+  try {
+    // The current version, and exactly its text.
+    const vs = await api("/api/history?path=" + encodeURIComponent(path));
+    const cur = vs.find((v) => v.replaced_at === null);
+    if (!cur) throw new Error("文件不存在");
+    if (cur.size > TEXT_LIMIT) throw new Error(`文件太大（${size(cur.size)}），不能在网页里编辑`);
+    const res = await fetch(fileUrl(path, "&inline=1&version=" + cur.version), { credentials: "same-origin" });
+    if (!res.ok) throw new Error(res.statusText || "打不开这个文件");
+    const buf = await res.arrayBuffer();
+    let wasUtf8 = true;
+    try { new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch { wasUtf8 = false; }
+    if (viewing !== path) return;
+    const text = decode(buf);
+    editing = { path, version: cur.version, text, wasUtf8 };
+    const ta = document.createElement("textarea");
+    ta.className = "editor" + (kindOf(path) === "md" ? " wrap" : "");
+    ta.spellcheck = false;
+    ta.value = text;
+    ta.oninput = () => {
+      const t = $("vTitle");
+      if (dirty() && !t.querySelector(".dirty")) t.insertAdjacentHTML("beforeend", `<span class="dirty">未保存</span>`);
+      if (!dirty()) t.querySelector(".dirty")?.remove();
+    };
+    ta.onkeydown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); }
+      if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); ta.setRangeText("\t", ta.selectionStart, ta.selectionEnd, "end"); ta.oninput(); }
+    };
+    body.replaceChildren(ta);
+    editMode(true);
+    ta.focus();
+  } catch (e) {
+    if (viewing === path) body.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+async function save(force = false) {
+  if (!editing) return;
+  const ta = $("vBody").querySelector("textarea");
+  if (!editing.wasUtf8 && !editing.warned) {
+    if (!confirm("这个文件不是 UTF-8 编码（可能是 GBK）。保存后会改成 UTF-8，旧程序打开可能乱码。继续保存吗？")) return;
+    editing.warned = true;
+  }
+  const text = ta.value, path = editing.path;
+  $("vSave").disabled = true;
+  try {
+    const q = `path=${encodeURIComponent(path)}&mtime=${Date.now()}` + (force ? "" : `&base=${editing.version}`);
+    const res = await fetch("/api/upload?" + q, { method: "PUT", credentials: "same-origin", body: new Blob([text], { type: "text/plain" }) });
+    if (res.status === 401) { showLogin(); throw new Error("需要登录"); }
+    if (res.status === 409) {
+      $("vSave").disabled = false;
+      if (confirm("保存失败：这个文件在别处被改过（或被删除了）。\n\n点“确定”用你的内容覆盖它（被覆盖的版本留在历史里）；点“取消”先不保存，你可以复制内容后重新打开文件。")) return save(true);
+      return;
+    }
+    if (!res.ok) { let m = res.statusText; try { m = (await res.json()).error || m; } catch {} throw new Error(m); }
+    const { version } = await res.json();
+    if (editing && editing.path === path) {
+      editing.version = version; editing.text = text; editing.wasUtf8 = true;
+      $("vTitle").querySelector(".dirty")?.remove();
+    }
+    toast("已保存");
+    load();
+  } catch (e) { toast(e.message); }
+  $("vSave").disabled = false;
+}
+$("vEdit").onclick = () => { if (viewing) startEditing(); };
+$("vSave").onclick = () => save();
+$("vDiscard").onclick = () => {
+  if (!leaveEditor()) return;
+  editing = null; editMode(false);
+  const path = viewing;
+  editing = null; editMode(false);
+  preview(path, 0);
+};
+window.addEventListener("beforeunload", (e) => { if (dirty()) { e.preventDefault(); e.returnValue = ""; } });
 $("vHist").onclick = () => { if (viewing) showHistory(viewing); };
 $("vBody").onclick = (e) => {
   const a = e.target.closest("a");
