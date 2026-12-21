@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#2563eb">
+<link rel="manifest" href="data:application/manifest+json,%7B%22name%22%3A%22Tide%22%2C%22short_name%22%3A%22Tide%22%2C%22start_url%22%3A%22%2F%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%230f1218%22%2C%22theme_color%22%3A%22%232563eb%22%7D">
 <title>Tide</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M6 19c3-4 6-4 10 0s7 4 10 0v5H6z' fill='white'/%3E%3Cpath d='M6 13c3-4 6-4 10 0s7 4 10 0' stroke='white' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
 <style>
@@ -66,7 +68,32 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px; }
 .crumbs a { color: var(--text); text-decoration: none; padding: 2px 6px; border-radius: 6px; }
 .crumbs a:hover { background: var(--hover); }
 .crumbs span { color: var(--muted); }
-.filter { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); width: 180px; }
+.filter { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); width: 220px; }
+.batch-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 14px; background: var(--accent-soft); border-bottom: 1px solid var(--line); font-size: 13px; }
+.batch-bar b { color: var(--accent); margin-right: 4px; }
+th.chk, td.chk { width: 34px; padding-right: 0; text-align: center; }
+th.sort { cursor: pointer; user-select: none; }
+th.sort:hover { color: var(--text); }
+.subpath { font-size: 12px; color: var(--muted); margin-left: 6px; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 12px; background: var(--hover); color: var(--muted); }
+.badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.badge.warn { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; box-shadow: var(--shadow); }
+.stat-card .k { font-size: 12px; color: var(--muted); }
+.stat-card .v { font-size: 22px; font-weight: 650; margin-top: 4px; }
+.stat-card .s { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.panel-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); margin-bottom: 16px; overflow: hidden; }
+.panel-head { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.panel-head b { flex: 1; }
+.panel-body { padding: 16px; }
+.form-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.form-row input[type=text], .form-row input[type=password], .form-row select { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
+.secret-box { padding: 12px 14px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent); margin-bottom: 12px; font-size: 13px; }
+.secret-box code { font-family: var(--mono); word-break: break-all; }
+.field { margin-bottom: 12px; }
+.field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.field select, .field input { width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; position: relative; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -211,7 +238,9 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
     <div class="brand"><svg class="ico" style="width:24px;height:24px"><use href="#i-logo"/></svg>Tide</div>
     <nav class="tabs">
       <button id="tabFiles" class="on">文件</button>
+      <button id="tabShares">分享</button>
       <button id="tabTrash">回收站</button>
+      <button id="tabManage">管理</button>
     </nav>
     <div class="spacer"></div>
     <div class="usage" id="usage"></div>
@@ -222,7 +251,7 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
     <section id="filesView">
       <div class="tools">
         <nav class="crumbs" id="crumbs"></nav>
-        <input class="filter" id="filter" placeholder="筛选当前文件夹">
+        <input class="filter" id="filter" placeholder="搜索全盘文件…">
         <button id="upFiles" class="primary">上传文件</button>
         <button id="upFolder">上传文件夹</button>
         <button id="newFolder">新建文件夹</button>
@@ -231,8 +260,21 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
         <input type="file" id="pickFolder" webkitdirectory hidden>
       </div>
       <div class="card" id="dropZone">
+        <div class="batch-bar hidden" id="batchBar">
+          <b id="batchCount">已选 0 项</b>
+          <button id="batchZip">打包下载 ZIP</button>
+          <button id="batchMove">移动到…</button>
+          <button id="batchDel" class="danger">删除</button>
+          <button class="link" id="batchClear">取消选择</button>
+        </div>
         <table>
-          <thead><tr><th>名称</th><th class="num hide-sm">大小</th><th class="num hide-sm">修改时间</th><th></th></tr></thead>
+          <thead><tr>
+            <th class="chk"><input type="checkbox" id="selAll" title="全选"></th>
+            <th class="sort" data-sort="name">名称 <span id="s-name"></span></th>
+            <th class="num hide-sm sort" data-sort="size">大小 <span id="s-size"></span></th>
+            <th class="num hide-sm sort" data-sort="mtime">修改时间 <span id="s-mtime"></span></th>
+            <th></th>
+          </tr></thead>
           <tbody id="rows"></tbody>
         </table>
         <div class="empty hidden" id="empty">这个文件夹是空的。把文件或文件夹拖到这里上传。</div>
@@ -240,14 +282,63 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
       </div>
     </section>
 
+    <section id="sharesView" class="hidden">
+      <div class="tools"><div class="crumbs">外链分享 <span style="margin-left:8px">生成只读链接分享给他人，无需交出主令牌</span></div></div>
+      <div class="card">
+        <table>
+          <thead><tr><th>分享内容</th><th class="hide-sm">权限 / 有效期</th><th class="num hide-sm">下载</th><th></th></tr></thead>
+          <tbody id="shareRows"></tbody>
+        </table>
+        <div class="empty hidden" id="shareEmpty">还没有创建任何分享。在文件列表的“⋯”菜单中点击“分享…”即可生成外链。</div>
+      </div>
+    </section>
+
     <section id="trashView" class="hidden">
-      <div class="tools"><div class="crumbs">回收站 <span style="margin-left:8px">删除的文件保留 30 天</span></div></div>
+      <div class="tools">
+        <div class="crumbs">回收站 <span id="trashHint" style="margin-left:8px">删除的文件保留 30 天</span></div>
+        <button id="emptyTrash" class="danger">清空回收站</button>
+      </div>
       <div class="card">
         <table>
           <thead><tr><th>文件</th><th class="num hide-sm">大小</th><th class="num hide-sm">删除时间</th><th></th></tr></thead>
           <tbody id="trashRows"></tbody>
         </table>
         <div class="empty hidden" id="trashEmpty">回收站是空的。</div>
+      </div>
+    </section>
+
+    <section id="manageView" class="hidden">
+      <div class="grid2" id="statCards"></div>
+      <div class="panel-box">
+        <div class="panel-head">
+          <b>存储清理与保留策略</b>
+          <button id="btnGc" class="primary">立即清理空间 (GC)</button>
+        </div>
+        <div class="panel-body">
+          <div id="policyInfo" style="color:var(--muted);font-size:13px"></div>
+          <div id="gcResult" style="margin-top:8px;font-size:13px"></div>
+        </div>
+      </div>
+      <div class="panel-box">
+        <div class="panel-head">
+          <b>WebDAV 应用密码</b>
+          <span style="color:var(--muted);font-size:13px">地址：<code id="davUrl"></code></span>
+          <button id="copyDavUrl" class="link">复制地址</button>
+        </div>
+        <div class="panel-body">
+          <div id="davCreated" class="secret-box hidden"></div>
+          <form id="davForm" class="form-row">
+            <input type="text" id="davName" placeholder="应用名称（如 obsidian）" required>
+            <input type="text" id="davDir" placeholder="限定目录（留空为全盘）">
+            <label style="display:inline-flex;gap:5px;align-items:center;font-size:13px"><input type="checkbox" id="davRo"> 仅只读</label>
+            <button type="submit" class="primary">生成密码</button>
+          </form>
+          <table>
+            <thead><tr><th>名称</th><th>可访问目录</th><th>权限</th><th></th></tr></thead>
+            <tbody id="davRows"></tbody>
+          </table>
+          <div class="empty hidden" id="davEmpty" style="padding:24px">还没有 WebDAV 应用密码。</div>
+        </div>
       </div>
     </section>
   </main>
@@ -260,7 +351,32 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
 
 <dialog id="hist">
   <div class="head"><b id="histTitle"></b><button class="link" id="histClose">关闭</button></div>
-  <div class="body"><table><thead><tr><th>版本</th><th class="num">大小</th><th class="num">修改时间</th><th></th></tr></thead><tbody id="histRows"></tbody></table><p style="margin:8px 0 0;font-size:12px;color:var(--muted)">每个文件保留最近 10 个历史版本</p></div>
+  <div class="body"><table><thead><tr><th>版本</th><th class="num">大小</th><th class="num">修改时间</th><th></th></tr></thead><tbody id="histRows"></tbody></table><p id="histNote" style="margin:8px 0 0;font-size:12px;color:var(--muted)">每个文件保留最近 10 个历史版本</p></div>
+</dialog>
+
+<dialog id="shareDlg" class="small">
+  <div class="head"><b id="shareDlgTitle">创建外链分享</b><button class="link" id="shareDlgClose">关闭</button></div>
+  <form class="body" id="shareForm" style="padding:16px 18px">
+    <div class="field">
+      <label>有效期</label>
+      <select id="shareExp">
+        <option value="86400">1 天</option>
+        <option value="604800" selected>7 天</option>
+        <option value="2592000">30 天</option>
+        <option value="0">永久有效</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>提取码（留空则无需密码）</label>
+      <input id="sharePwd" type="text" placeholder="可选，例如 2026" autocomplete="off">
+    </div>
+    <div id="shareResult" class="secret-box hidden"></div>
+    <div class="err-line" id="shareErr"></div>
+  </form>
+  <div class="foot">
+    <button type="button" class="link" id="shareCancel">关闭</button>
+    <button type="button" class="primary" id="shareCreate">生成链接</button>
+  </div>
 </dialog>
 
 <dialog id="ask" class="small">
@@ -281,6 +397,8 @@ dialog .foot .note { flex: 1; color: var(--muted); font-size: 12px; overflow: hi
 
 <dialog id="viewer" class="viewer">
   <div class="head"><b id="vTitle"></b>
+    <button class="link hidden" id="vPrev">上一张</button>
+    <button class="link hidden" id="vNext">下一张</button>
     <a class="link" id="vNewTab" target="_blank" rel="noopener">新标签页打开</a>
     <a class="link" id="vDownload" download>下载</a>
     <button class="link" id="vHist">历史</button>
@@ -342,12 +460,42 @@ $("loginForm").onsubmit = async (e) => {
 };
 $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); showLogin(); };
 
-// ---- browsing ----
+// ---- browsing, search, sorting & batch selection ----
 let dir = "";
 let listing = { folders: [], files: [] };
+let searchMode = false;
+let searchTimer = null;
+let sortKey = "name";
+let sortAsc = true;
+let lastStats = null;
+const selected = new Map(); // path -> { path, dir }
 const dirFromHash = () => decodeURIComponent(location.hash.replace(/^#\/?/, ""));
 
+async function copyText(txt, okMsg = "已复制") {
+  try { await navigator.clipboard.writeText(txt); toast(okMsg); }
+  catch { prompt("请手动复制：", txt); }
+}
+
+function updateBatchBar() {
+  const n = selected.size;
+  $("batchBar").classList.toggle("hidden", n === 0);
+  $("batchCount").textContent = `已选 ${n} 项`;
+  const checks = [...$("rows").querySelectorAll("input.row-chk")];
+  $("selAll").checked = checks.length > 0 && checks.every((c) => c.checked);
+}
+
+function clearSelection() {
+  selected.clear();
+  $("selAll").checked = false;
+  updateBatchBar();
+}
+
 function crumbs() {
+  if (searchMode) {
+    $("crumbs").innerHTML = `<a href="#/${encodeURIComponent(dir)}" id="exitSearch">← 返回目录</a><span>·</span><span>搜索「${esc($("filter").value.trim())}」的结果</span>`;
+    $("exitSearch").onclick = (e) => { e.preventDefault(); $("filter").value = ""; searchMode = false; load(); };
+    return;
+  }
   const parts = dir ? dir.split("/") : [];
   let html = `<a href="#/">全部文件</a>`;
   parts.forEach((p, i) => {
@@ -358,32 +506,135 @@ function crumbs() {
 
 async function load() {
   dir = dirFromHash();
+  clearSelection();
+  const q = $("filter").value.trim();
+  searchMode = q.length > 0;
   crumbs();
-  try { listing = await api("/api/list?dir=" + encodeURIComponent(dir)); render(); }
-  catch (e) { toast(e.message); }
+  try {
+    listing = searchMode
+      ? await api("/api/search?q=" + encodeURIComponent(q))
+      : await api("/api/list?dir=" + encodeURIComponent(dir));
+    render();
+  } catch (e) { toast(e.message); }
   stats();
 }
 
-function render() {
-  const q = $("filter").value.trim().toLowerCase();
-  const match = (n) => !q || n.toLowerCase().includes(q);
-  const sub = (name) => (dir ? dir + "/" : "") + name;
-  let html = "";
-  for (const f of listing.folders.filter((f) => match(f.name))) {
-    html += `<tr><td class="name"><a href="#/${encodeURIComponent(sub(f.name))}"><svg class="ico"><use href="#i-folder"/></svg><span>${esc(f.name)}</span></a></td>
-      <td class="num hide-sm">${f.files ? `${f.files} 个文件 · ${size(f.size)}` : "空文件夹"}</td><td class="num hide-sm">${when(f.mtime)}</td>
-      <td class="acts"><button class="link more" data-menu="dir" data-path="${esc(sub(f.name))}" title="更多操作">⋯</button></td></tr>`;
+function cmpItems(a, b) {
+  let d = 0;
+  if (sortKey === "size") d = (a.size || 0) - (b.size || 0);
+  else if (sortKey === "mtime") d = (a.mtime || 0) - (b.mtime || 0);
+  else d = a.name.toLowerCase().localeCompare(b.name.toLowerCase(), "zh-CN");
+  return sortAsc ? d : -d;
+}
+
+function renderSortIcons() {
+  for (const k of ["name", "size", "mtime"]) {
+    $("s-" + k).textContent = sortKey === k ? (sortAsc ? "↑" : "↓") : "";
   }
-  for (const f of listing.files.filter((f) => match(f.name))) {
-    html += `<tr><td class="name"><a href="${fileUrl(f.path, "&inline=1")}" data-view="${esc(f.path)}" data-size="${f.size}"><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
+}
+
+function render() {
+  renderSortIcons();
+  const sub = (name) => (dir ? dir + "/" : "") + name;
+  const folders = [...listing.folders].sort(cmpItems);
+  const files = [...listing.files].sort(cmpItems);
+  let html = "";
+  for (const f of folders) {
+    const p = f.path || sub(f.name);
+    const parentHint = searchMode && parentOf(p) ? `<span class="subpath">${esc(parentOf(p))}</span>` : "";
+    const chk = selected.has(p) ? " checked" : "";
+    html += `<tr><td class="chk"><input type="checkbox" class="row-chk" data-path="${esc(p)}" data-dir="1"${chk}></td>
+      <td class="name"><a href="#/${encodeURIComponent(p)}"><svg class="ico"><use href="#i-folder"/></svg><span>${esc(f.name)}</span>${parentHint}</a></td>
+      <td class="num hide-sm">${f.files ? `${f.files} 个文件 · ${size(f.size)}` : "空文件夹"}</td><td class="num hide-sm">${when(f.mtime)}</td>
+      <td class="acts"><a class="link-a" href="/api/zip?dir=${encodeURIComponent(p)}" download>ZIP</a><button class="link more" data-menu="dir" data-path="${esc(p)}" title="更多操作">⋯</button></td></tr>`;
+  }
+  for (const f of files) {
+    const parentHint = searchMode && parentOf(f.path) ? `<span class="subpath">${esc(parentOf(f.path))}</span>` : "";
+    const chk = selected.has(f.path) ? " checked" : "";
+    html += `<tr><td class="chk"><input type="checkbox" class="row-chk" data-path="${esc(f.path)}" data-dir="0"${chk}></td>
+      <td class="name"><a href="${fileUrl(f.path, "&inline=1")}" data-view="${esc(f.path)}" data-size="${f.size}"><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span>${parentHint}</a></td>
       <td class="num hide-sm">${size(f.size)}</td><td class="num hide-sm">${when(f.mtime)}</td>
       <td class="acts"><a class="link-a" href="${fileUrl(f.path)}" download>下载</a><button class="link more" data-menu="file" data-path="${esc(f.path)}" title="更多操作">⋯</button></td></tr>`;
   }
   $("rows").innerHTML = html;
+  $("empty").textContent = searchMode ? "没有找到匹配的文件或文件夹。" : "这个文件夹是空的。把文件或文件夹拖到这里上传。";
   $("empty").classList.toggle("hidden", html !== "");
+  updateBatchBar();
 }
 
+document.querySelectorAll("th.sort").forEach((th) => {
+  th.onclick = () => {
+    const k = th.dataset.sort;
+    if (sortKey === k) sortAsc = !sortAsc;
+    else { sortKey = k; sortAsc = k === "name"; }
+    render();
+  };
+});
+
+$("selAll").onchange = (e) => {
+  const on = e.target.checked;
+  selected.clear();
+  $("rows").querySelectorAll("input.row-chk").forEach((c) => {
+    c.checked = on;
+    if (on) selected.set(c.dataset.path, { path: c.dataset.path, dir: c.dataset.dir === "1" });
+  });
+  updateBatchBar();
+};
+
+$("rows").onchange = (e) => {
+  const c = e.target.closest("input.row-chk");
+  if (!c) return;
+  if (c.checked) selected.set(c.dataset.path, { path: c.dataset.path, dir: c.dataset.dir === "1" });
+  else selected.delete(c.dataset.path);
+  updateBatchBar();
+};
+
+$("batchClear").onclick = () => {
+  $("rows").querySelectorAll("input.row-chk").forEach((c) => { c.checked = false; });
+  clearSelection();
+};
+
+$("batchZip").onclick = async () => {
+  const items = [...selected.values()];
+  if (!items.length) return;
+  toast("正在打包下载…");
+  try {
+    const res = await fetch("/api/zip", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items, name: (dir ? nameOf(dir) : "tide-selected") + ".zip" }),
+    });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) { let m = "打包失败"; try { m = (await res.json()).error || m; } catch {} throw new Error(m); }
+    const blob = await res.blob();
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = u; a.download = (dir ? nameOf(dir) : "tide-selected") + ".zip";
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 30000);
+  } catch (e) { toast(e.message); }
+};
+
+$("batchDel").onclick = async () => {
+  const items = [...selected.values()];
+  if (!items.length) return;
+  if (!confirm(`确定删除选中的 ${items.length} 项？\n文件会移入回收站，可随时恢复。`)) return;
+  let ok = 0;
+  for (const it of items) {
+    try { await post("/api/remove", { path: it.path, dir: it.dir }); ok++; } catch (e) { toast(it.path + ": " + e.message); }
+  }
+  toast(`已删除 ${ok} 项`);
+  load();
+};
+
+$("batchMove").onclick = () => {
+  const items = [...selected.values()];
+  if (!items.length) return;
+  moveBatch(items);
+};
+
 $("rows").onclick = (e) => {
+  if (e.target.closest("input.row-chk")) return;
   const v = e.target.closest("a[data-view]");
   if (v && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); preview(v.dataset.view, +v.dataset.size); return; }
   const b = e.target.closest("button[data-menu]");
@@ -439,9 +690,9 @@ window.addEventListener("scroll", closeMenu, true);
 function rowMenu(button, path, isDir) {
   closeMenu();
   const items = isDir
-    ? [["open", "打开"], ["rename", "重命名"], ["move", "移动到…"], "-", ["rm", "删除", "danger"]]
+    ? [["open", "打开"], ["share", "分享…"], ["zip", "打包下载 ZIP"], ["rename", "重命名"], ["move", "移动到…"], "-", ["rm", "删除", "danger"]]
     : [["view", "预览"], ...(kindOf(path) === "text" || kindOf(path) === "md" ? [["edit", "编辑"]] : []),
-       ["rename", "重命名"], ["move", "移动到…"], ["hist", "历史版本"], "-", ["rm", "删除", "danger"]];
+       ["share", "分享…"], ["rename", "重命名"], ["move", "移动到…"], ["hist", "历史版本"], "-", ["rm", "删除", "danger"]];
   const m = menuEl = document.createElement("div");
   m.className = "menu";
   m.innerHTML = items.map((it) => (it === "-" ? "<hr>" : `<button data-act="${it[0]}" class="${it[2] || ""}">${it[1]}</button>`)).join("");
@@ -455,6 +706,8 @@ function rowMenu(button, path, isDir) {
     closeMenu();
     const act = b.dataset.act;
     if (act === "open") location.hash = "#/" + encodeURIComponent(path);
+    if (act === "zip") location.href = "/api/zip?dir=" + encodeURIComponent(path);
+    if (act === "share") openShareDialog(path, isDir);
     if (act === "view") preview(path, listing.files.find((f) => f.path === path)?.size || 0);
     if (act === "edit") preview(path, listing.files.find((f) => f.path === path)?.size || 0, true);
     if (act === "hist") showHistory(path);
@@ -506,11 +759,17 @@ $("newFile").onclick = async () => {
   if (kindOf(path) === "text" || kindOf(path) === "md") preview(path, 0, true);
 };
 
-// ---- move: pick a folder ----
-let pick = { from: "", isDir: false, at: "", done: null };
+// ---- move: pick a folder (single or batch) ----
+let pick = { items: [], at: "" };
 async function moveTo(path, isDir) {
-  pick = { from: path, isDir, at: parentOf(path) };
+  pick = { items: [{ path, dir: isDir }], at: parentOf(path) };
   $("pickTitle").textContent = `把「${nameOf(path)}」移动到`;
+  $("picker").showModal();
+  pickLoad();
+}
+async function moveBatch(items) {
+  pick = { items, at: dir };
+  $("pickTitle").textContent = `把选中的 ${items.length} 项移动到`;
   $("picker").showModal();
   pickLoad();
 }
@@ -521,16 +780,17 @@ async function pickLoad() {
   let l;
   try { l = await api("/api/list?dir=" + encodeURIComponent(at)); } catch (e) { toast(e.message); return; }
   if (at !== pick.at) return;
-  // Not into itself.
-  const inside = (p) => pick.isDir && (p === pick.from || p.startsWith(pick.from + "/"));
+  const inside = (p) => pick.items.some((it) => it.dir && (p === it.path || p.startsWith(it.path + "/")));
   $("pickList").innerHTML = l.folders.map((f) => {
     const p = join(at, f.name);
     return `<li class="${inside(p) ? "off" : ""}" data-at="${esc(p)}"><svg class="ico"><use href="#i-folder"/></svg>${esc(f.name)}</li>`;
   }).join("") || `<li class="off">没有子文件夹</li>`;
-  const here = at === parentOf(pick.from), into = inside(at);
-  const clash = !here && [...l.folders, ...l.files].some((f) => f.name.toLowerCase() === nameOf(pick.from).toLowerCase());
-  $("pickOk").disabled = here || into || clash;
-  $("pickNote").textContent = here ? "它已经在这个文件夹里" : into ? "不能移到它自己里面" : clash ? "这里已经有同名的文件或文件夹" : "移到：" + (at || "全部文件");
+  const allHere = pick.items.every((it) => at === parentOf(it.path));
+  const into = inside(at);
+  const existing = new Set([...l.folders, ...l.files].map((f) => f.name.toLowerCase()));
+  const clash = pick.items.some((it) => at !== parentOf(it.path) && existing.has(nameOf(it.path).toLowerCase()));
+  $("pickOk").disabled = allHere || into || clash;
+  $("pickNote").textContent = allHere ? "已经在这个文件夹里" : into ? "不能移到它自己里面" : clash ? "这里已经有同名的文件或文件夹" : "移到：" + (at || "全部文件");
   pick.names = [...l.folders, ...l.files].map((f) => f.name);
 }
 const pickGo = (e) => {
@@ -550,19 +810,29 @@ $("pickNew").onclick = async () => {
   pickLoad();
 };
 $("pickOk").onclick = async () => {
-  const to = join(pick.at, nameOf(pick.from));
-  try { await post("/api/move", { from: pick.from, to }); toast("已移动到「" + (pick.at || "全部文件") + "」"); $("picker").close(); }
-  catch (e) { toast(e.message); }
+  let ok = 0;
+  for (const it of pick.items) {
+    if (parentOf(it.path) === pick.at) continue;
+    try { await post("/api/move", { from: it.path, to: join(pick.at, nameOf(it.path)) }); ok++; }
+    catch (e) { toast(nameOf(it.path) + ": " + e.message); }
+  }
+  $("picker").close();
+  if (ok) toast(`已移动 ${ok} 项到「${pick.at || "全部文件"}」`);
   load();
 };
 
-$("filter").oninput = render;
-window.onhashchange = () => { $("filter").value = ""; load(); };
+$("filter").oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => load(), 220);
+};
+window.onhashchange = () => { $("filter").value = ""; searchMode = false; load(); };
 
 async function stats() {
   try {
-    const s = await api("/api/stats");
+    const s = lastStats = await api("/api/stats");
     $("usage").textContent = `${s.files} 个文件 · ${size(s.bytes)}（实际占用 ${size(s.stored)}）`;
+    $("trashHint").textContent = `删除的文件保留 ${s.trash_days} 天`;
+    $("histNote").textContent = `每个文件保留最近 ${s.history_versions} 个历史版本`;
   } catch {}
 }
 
@@ -589,6 +859,81 @@ async function showHistory(path) {
 }
 $("histClose").onclick = () => $("hist").close();
 
+// ---- shares ----
+let shareTarget = null;
+function shareUrl(id) { return location.origin + "/s/" + id; }
+
+function openShareDialog(path, isDir) {
+  shareTarget = { path, isDir };
+  $("shareDlgTitle").textContent = `分享「${nameOf(path) || "全部文件"}」`;
+  $("sharePwd").value = "";
+  $("shareErr").textContent = "";
+  $("shareResult").classList.add("hidden");
+  $("shareCreate").disabled = false;
+  $("shareDlg").showModal();
+}
+
+$("shareDlgClose").onclick = $("shareCancel").onclick = () => $("shareDlg").close();
+$("shareCreate").onclick = async () => {
+  if (!shareTarget) return;
+  $("shareErr").textContent = "";
+  $("shareCreate").disabled = true;
+  try {
+    const pwd = $("sharePwd").value.trim();
+    const exp = +$("shareExp").value;
+    const s = await post("/api/shares", {
+      path: shareTarget.path,
+      is_dir: shareTarget.isDir,
+      password: pwd || null,
+      expires_in_secs: exp > 0 ? exp : null,
+    });
+    const url = shareUrl(s.id);
+    const copyStr = pwd ? `${url}\n提取码：${pwd}` : url;
+    $("shareResult").innerHTML = `<div><b>分享链接已生成：</b></div>
+      <div style="margin:6px 0"><a href="${esc(url)}" target="_blank" rel="noopener"><code>${esc(url)}</code></a>${pwd ? ` · 提取码：<code>${esc(pwd)}</code>` : ""}</div>
+      <button type="button" class="primary" id="copyShareNow" style="padding:4px 12px;font-size:13px">复制链接${pwd ? "和提取码" : ""}</button>`;
+    $("shareResult").classList.remove("hidden");
+    $("copyShareNow").onclick = () => copyText(copyStr, "分享链接已复制");
+    stats();
+  } catch (e) {
+    $("shareErr").textContent = e.message;
+  }
+  $("shareCreate").disabled = false;
+};
+
+async function loadShares() {
+  try {
+    const items = await api("/api/shares");
+    $("shareRows").innerHTML = items.map((s) => {
+      const url = shareUrl(s.id);
+      const badge = s.expired
+        ? `<span class="badge warn">已过期</span>`
+        : (s.has_password ? `<span class="badge">提取码</span> ` : `<span class="badge ok">公开</span> `)
+          + `<span style="color:var(--muted);font-size:12px">${s.expires_at ? "至 " + when(s.expires_at) : "永久"}</span>`;
+      return `<tr>
+        <td class="name"><a href="${esc(url)}" target="_blank" rel="noopener"><svg class="ico"><use href="#i-${s.is_dir ? "folder" : "file"}"/></svg><span>${esc(s.path || "全部文件")}</span></a></td>
+        <td class="hide-sm">${badge}</td>
+        <td class="num hide-sm">${s.downloads} 次</td>
+        <td class="acts" style="opacity:1">
+          <button class="link" data-copy="${esc(url)}">复制链接</button>
+          <button class="link danger" data-del="${esc(s.id)}">取消</button>
+        </td></tr>`;
+    }).join("");
+    $("shareEmpty").classList.toggle("hidden", items.length > 0);
+  } catch (e) { toast(e.message); }
+}
+
+$("shareRows").onclick = async (e) => {
+  const cp = e.target.closest("button[data-copy]");
+  if (cp) { copyText(cp.dataset.copy, "分享链接已复制"); return; }
+  const del = e.target.closest("button[data-del]");
+  if (del) {
+    if (!confirm("取消这个分享链接？他人将无法继续访问。")) return;
+    try { await post("/api/shares/delete", { id: del.dataset.del }); toast("已取消分享"); loadShares(); stats(); }
+    catch (e) { toast(e.message); }
+  }
+};
+
 // ---- trash ----
 async function loadTrash() {
   try {
@@ -596,25 +941,115 @@ async function loadTrash() {
     $("trashRows").innerHTML = items.map((t) => `<tr>
       <td class="name"><span style="display:inline-flex;gap:10px;align-items:center"><svg class="ico"><use href="#i-file"/></svg>${esc(t.path)}</span></td>
       <td class="num hide-sm">${size(t.size)}</td><td class="num hide-sm">${when(t.deleted_at)}</td>
-      <td class="acts" style="opacity:1"><button class="link" data-path="${esc(t.path)}" data-v="${t.version}">恢复</button></td></tr>`).join("");
+      <td class="acts" style="opacity:1">
+        <button class="link" data-restore-path="${esc(t.path)}" data-v="${t.version}">恢复</button>
+        <button class="link danger" data-purge-path="${esc(t.path)}">彻底删除</button>
+      </td></tr>`).join("");
     $("trashEmpty").classList.toggle("hidden", items.length > 0);
+    $("emptyTrash").disabled = items.length === 0;
   } catch (e) { toast(e.message); }
 }
 $("trashRows").onclick = async (e) => {
-  const b = e.target.closest("button"); if (!b) return;
-  await api("/api/restore", { method: "POST", body: JSON.stringify({ path: b.dataset.path, version: +b.dataset.v }) })
-    .then(() => toast("已恢复：" + b.dataset.path)).catch((e) => toast(e.message));
-  loadTrash(); stats();
+  const rb = e.target.closest("button[data-restore-path]");
+  if (rb) {
+    await api("/api/restore", { method: "POST", body: JSON.stringify({ path: rb.dataset.restorePath, version: +rb.dataset.v }) })
+      .then(() => toast("已恢复：" + rb.dataset.restorePath)).catch((e) => toast(e.message));
+    loadTrash(); stats();
+    return;
+  }
+  const pb = e.target.closest("button[data-purge-path]");
+  if (pb) {
+    if (!confirm(`彻底删除「${pb.dataset.purgePath}」？此操作不可撤销。`)) return;
+    await post("/api/trash/purge", { path: pb.dataset.purgePath })
+      .then(() => toast("已彻底删除")).catch((e) => toast(e.message));
+    loadTrash(); stats();
+  }
 };
+$("emptyTrash").onclick = async () => {
+  if (!confirm("确定清空回收站？所有已删除文件的记录将被永久清除。")) return;
+  try { await post("/api/trash/purge", {}); toast("回收站已清空"); loadTrash(); stats(); }
+  catch (e) { toast(e.message); }
+};
+
+// ---- manage (storage, GC, WebDAV) ----
+async function loadManage() {
+  await stats();
+  const s = lastStats || { files: 0, bytes: 0, stored: 0, history_versions: 10, trash_days: 30, shares: 0, dav_passwords: 0 };
+  const saved = s.bytes > s.stored ? `${((1 - s.stored / s.bytes) * 100).toFixed(1)}% 去重节省` : "含历史版本占用";
+  $("statCards").innerHTML = `
+    <div class="stat-card"><div class="k">文件总数</div><div class="v">${s.files}</div><div class="s">逻辑总大小 ${size(s.bytes)}</div></div>
+    <div class="stat-card"><div class="k">实际块占用</div><div class="v">${size(s.stored)}</div><div class="s">${saved}</div></div>
+    <div class="stat-card"><div class="k">外链分享 / WebDAV</div><div class="v">${s.shares} / ${s.dav_passwords}</div><div class="s">可随时在线吊销</div></div>`;
+  $("policyInfo").textContent = `当前保留策略：每个文件保留最近 ${s.history_versions} 个历史版本，回收站保留 ${s.trash_days} 天（可通过环境变量 TIDE_HISTORY_VERSIONS / TIDE_TRASH_DAYS 调整）。未被引用的内容块每 6 小时自动回收，也可点击右上角手动清理。`;
+  $("davUrl").textContent = location.origin + "/dav/";
+  loadDavPasswords();
+}
+
+$("copyDavUrl").onclick = () => copyText(location.origin + "/dav/", "WebDAV 地址已复制");
+$("btnGc").onclick = async () => {
+  $("btnGc").disabled = true;
+  $("gcResult").textContent = "正在清理…";
+  try {
+    const r = await post("/api/gc", {});
+    $("gcResult").textContent = r.chunks ? `已清理 ${r.chunks} 个未引用块，释放 ${size(r.bytes)}。` : "没有可清理的过期数据（24 小时内的未引用块会自动保护）。";
+    await stats();
+    loadManage();
+  } catch (e) { $("gcResult").textContent = "清理失败：" + e.message; }
+  $("btnGc").disabled = false;
+};
+
+async function loadDavPasswords() {
+  try {
+    const list = await api("/api/dav/passwords");
+    $("davRows").innerHTML = list.map((p) => `<tr>
+      <td><b>${esc(p.name)}</b></td>
+      <td><code>/${esc(p.dir)}</code></td>
+      <td>${p.read_only ? '<span class="badge">只读</span>' : '<span class="badge ok">读写</span>'}</td>
+      <td class="acts" style="opacity:1"><button class="link danger" data-rm-dav="${esc(p.name)}">吊销</button></td>
+    </tr>`).join("");
+    $("davEmpty").classList.toggle("hidden", list.length > 0);
+  } catch (e) { toast(e.message); }
+}
+
+$("davForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("davName").value.trim(), dir = $("davDir").value.trim(), read_only = $("davRo").checked;
+  if (!name) return;
+  try {
+    const r = await post("/api/dav/passwords", { name, dir, read_only });
+    $("davName").value = ""; $("davDir").value = ""; $("davRo").checked = false;
+    $("davCreated").innerHTML = `<div><b>已为「${esc(r.name)}」生成 WebDAV 密码（仅显示这一次，请立即保存）：</b></div>
+      <div style="margin:6px 0">用户名：<code>${esc(r.name)}</code> · 密码：<code>${esc(r.password)}</code></div>
+      <button type="button" class="primary" id="copyDavPwd" style="padding:4px 12px;font-size:13px">复制密码</button>`;
+    $("davCreated").classList.remove("hidden");
+    $("copyDavPwd").onclick = () => copyText(r.password, "WebDAV 密码已复制");
+    loadDavPasswords(); stats();
+  } catch (e) { toast(e.message); }
+};
+
+$("davRows").onclick = async (e) => {
+  const b = e.target.closest("button[data-rm-dav]");
+  if (!b) return;
+  if (!confirm(`吊销「${b.dataset.rmDav}」的 WebDAV 访问密码？`)) return;
+  try { await post("/api/dav/passwords/remove", { name: b.dataset.rmDav }); toast("已吊销"); loadDavPasswords(); stats(); }
+  catch (e) { toast(e.message); }
+};
+
 function tab(name) {
-  $("tabFiles").classList.toggle("on", name === "files");
-  $("tabTrash").classList.toggle("on", name === "trash");
-  $("filesView").classList.toggle("hidden", name !== "files");
-  $("trashView").classList.toggle("hidden", name !== "trash");
-  name === "trash" ? loadTrash() : load();
+  const map = { files: ["tabFiles", "filesView"], shares: ["tabShares", "sharesView"], trash: ["tabTrash", "trashView"], manage: ["tabManage", "manageView"] };
+  for (const [k, [btn, view]] of Object.entries(map)) {
+    $(btn).classList.toggle("on", k === name);
+    $(view).classList.toggle("hidden", k !== name);
+  }
+  if (name === "trash") loadTrash();
+  else if (name === "shares") loadShares();
+  else if (name === "manage") loadManage();
+  else load();
 }
 $("tabFiles").onclick = () => tab("files");
+$("tabShares").onclick = () => tab("shares");
 $("tabTrash").onclick = () => tab("trash");
+$("tabManage").onclick = () => tab("manage");
 
 // ---- uploads ----
 const queue = [];
@@ -640,9 +1075,76 @@ function pump() {
   $("qTitle").textContent = left ? `正在上传，剩余 ${left} 个` : "上传完成";
 }
 
+const CHUNKED_THRESHOLD = 4 * 1024 * 1024;
+
+function putPart(id, offset, slice, onProg) {
+  return new Promise((ok, fail) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", `/api/upload/part?id=${encodeURIComponent(id)}&offset=${offset}`);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProg(e.loaded); };
+    xhr.onload = () => {
+      if (xhr.status === 401) { showLogin(); return fail(new Error("未登录")); }
+      if (xhr.status >= 200 && xhr.status < 300) return ok();
+      let msg = "分片失败"; try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
+      fail(new Error(msg));
+    };
+    xhr.onerror = () => fail(new Error("网络错误"));
+    xhr.send(slice);
+  });
+}
+
+async function sendChunked(job, st, bar, finish) {
+  let id = null;
+  try {
+    const init = await post("/api/upload/init", {
+      path: job.path, size: job.file.size, mtime: job.file.lastModified || Date.now(),
+    });
+    id = init.id;
+    const partSize = init.part_size || CHUNKED_THRESHOLD;
+    let offset = 0;
+    while (offset < job.file.size) {
+      const end = Math.min(offset + partSize, job.file.size);
+      const slice = job.file.slice(offset, end);
+      let ok = false, lastErr = null;
+      for (let tries = 0; tries < 3 && !ok; tries++) {
+        try {
+          await putPart(id, offset, slice, (loaded) => {
+            const p = (offset + loaded) / job.file.size;
+            bar.style.width = (p * 100).toFixed(1) + "%";
+            st.textContent = p < 1 ? Math.floor(p * 100) + "%" : "处理中";
+          });
+          ok = true;
+        } catch (e) {
+          lastErr = e;
+          if (e.message === "未登录") throw e;
+          await new Promise((r) => setTimeout(r, 800 * (tries + 1)));
+        }
+      }
+      if (!ok) throw lastErr || new Error("上传失败");
+      offset = end;
+    }
+    st.textContent = "校验中";
+    await post("/api/upload/finish", { id });
+    finish(true, "完成");
+  } catch (e) {
+    if (id) post("/api/upload/abort", { id }).catch(() => {});
+    finish(false, e.message || "失败");
+  }
+}
+
 function send(job) {
   active++;
   const st = job.el.querySelector(".st"), bar = job.el.querySelector("i");
+  const finish = (ok, msg) => {
+    job.el.classList.add(ok ? "done" : "err");
+    st.textContent = msg; bar.style.width = "100%";
+    active--; pump();
+    if (!active && !queue.length) load();
+  };
+  if (job.file.size > CHUNKED_THRESHOLD) {
+    sendChunked(job, st, bar, finish);
+    return;
+  }
   const xhr = new XMLHttpRequest();
   xhr.open("PUT", `/api/upload?path=${encodeURIComponent(job.path)}&mtime=${job.file.lastModified || Date.now()}`);
   xhr.upload.onprogress = (e) => {
@@ -650,12 +1152,6 @@ function send(job) {
     const p = e.loaded / e.total;
     bar.style.width = (p * 100).toFixed(1) + "%";
     st.textContent = p < 1 ? Math.floor(p * 100) + "%" : "处理中";
-  };
-  const finish = (ok, msg) => {
-    job.el.classList.add(ok ? "done" : "err");
-    st.textContent = msg; bar.style.width = "100%";
-    active--; pump();
-    if (!active && !queue.length) load();
   };
   xhr.onload = () => {
     if (xhr.status === 401) { showLogin(); return finish(false, "未登录"); }
@@ -814,6 +1310,12 @@ async function preview(path, bytes, edit = false) {
   viewing = path;
   $("vNewTab").classList.remove("hidden");
   $("vEdit").classList.toggle("hidden", kind !== "text" && kind !== "md");
+  const imgs = kind === "img" ? listing.files.filter((f) => kindOf(f.path) === "img") : [];
+  const imgIdx = imgs.findIndex((f) => f.path === path);
+  $("vPrev").classList.toggle("hidden", imgIdx <= 0);
+  $("vNext").classList.toggle("hidden", imgIdx < 0 || imgIdx >= imgs.length - 1);
+  $("vPrev").onclick = () => { if (imgIdx > 0) preview(imgs[imgIdx - 1].path, imgs[imgIdx - 1].size); };
+  $("vNext").onclick = () => { if (imgIdx >= 0 && imgIdx < imgs.length - 1) preview(imgs[imgIdx + 1].path, imgs[imgIdx + 1].size); };
   const name = path.split("/").pop();
   $("vTitle").textContent = name;
   $("vTitle").title = path;
@@ -866,6 +1368,11 @@ async function preview(path, bytes, edit = false) {
 }
 
 $("vClose").onclick = () => { if (leaveEditor()) $("viewer").close(); };
+document.addEventListener("keydown", (e) => {
+  if (!$("viewer").open || editing) return;
+  if (e.key === "ArrowLeft" && !$("vPrev").classList.contains("hidden")) $("vPrev").click();
+  if (e.key === "ArrowRight" && !$("vNext").classList.contains("hidden")) $("vNext").click();
+});
 $("viewer").addEventListener("cancel", (e) => { if (!leaveEditor()) e.preventDefault(); }); // Esc
 $("viewer").addEventListener("close", () => { stopMedia(); editing = null; editMode(false); viewing = null; $("vBody").innerHTML = ""; });
 

@@ -1,8 +1,6 @@
 # Caddy site for a tide server on 127.0.0.1:18130: Caddy gets and renews the
 # HTTPS certificate by itself. Put your domain here, then
 #   sudo cp Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
-# Keep the name DNS-only (no Cloudflare proxy): whole-file uploads from the
-# web UI can exceed the proxy's request size cap.
 tide.example.com {
 	reverse_proxy 127.0.0.1:18130
 }

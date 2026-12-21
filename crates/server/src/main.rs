@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use tide_server::{Server, dav, load_or_create_token, read_token, router};
+use tide_server::{
+    HISTORY_VERSIONS, Server, ServerConfig, backup_db, dav, export_files, load_or_create_token, read_token, router,
+    verify_store,
+};
 
 #[derive(Parser)]
 #[command(version, about = "tide sync server")]
@@ -11,10 +14,19 @@ struct Cli {
     /// Data directory: the index and the chunk store.
     #[arg(long, env = "TIDE_DATA", default_value = "/srv/tide")]
     data: PathBuf,
+    /// Access token passed directly via flag or TIDE_TOKEN (overrides --token-file).
+    #[arg(long, env = "TIDE_TOKEN")]
+    token: Option<String>,
     /// File holding the access token clients send (one line, 16+ characters).
     /// `serve` and `token` make it with a random token if it is not there.
     #[arg(long, env = "TIDE_TOKEN_FILE", default_value = "/etc/tide/token")]
     token_file: PathBuf,
+    /// Number of previous versions to keep per file.
+    #[arg(long, env = "TIDE_HISTORY_VERSIONS", default_value_t = HISTORY_VERSIONS)]
+    history_versions: i64,
+    /// Days to keep deleted files in the trash before GC removes them.
+    #[arg(long, env = "TIDE_TRASH_DAYS", default_value_t = 30)]
+    trash_days: u64,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -37,6 +49,18 @@ enum Command {
     Dav {
         #[command(subcommand)]
         command: DavCommand,
+    },
+    /// Export all live files from the chunk store into a plain folder tree.
+    Export {
+        /// Destination directory to write plain files into.
+        dest: PathBuf,
+    },
+    /// Verify every chunk in the store against its BLAKE3 checksum.
+    Verify,
+    /// Create a consistent online hot backup of tide.db (safe while running).
+    Backup {
+        /// Destination SQLite file path (must not already exist).
+        dest: PathBuf,
     },
 }
 
@@ -94,12 +118,49 @@ fn main() -> anyhow::Result<()> {
     let command = match command {
         Command::Dav { command } => return dav_command(&cli.data, command),
         Command::Token => {
-            println!("{}", load_or_create_token(&cli.token_file)?.0);
+            if let Some(t) = cli.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                println!("{t}");
+            } else {
+                println!("{}", load_or_create_token(&cli.token_file)?.0);
+            }
+            return Ok(());
+        }
+        Command::Export { dest } => {
+            let (files, bytes) = export_files(&cli.data, &dest)?;
+            println!("exported {files} files ({bytes} bytes) to {}", dest.display());
+            return Ok(());
+        }
+        Command::Verify => {
+            let report = verify_store(&cli.data)?;
+            println!(
+                "checked {} files, {} chunks: {} missing, {} corrupt",
+                report.files_checked,
+                report.chunks_checked,
+                report.missing_chunks.len(),
+                report.corrupt_chunks.len()
+            );
+            for h in &report.missing_chunks {
+                eprintln!("missing chunk: {h}");
+            }
+            for h in &report.corrupt_chunks {
+                eprintln!("corrupt chunk: {h}");
+            }
+            anyhow::ensure!(
+                report.missing_chunks.is_empty() && report.corrupt_chunks.is_empty(),
+                "store verification failed"
+            );
+            return Ok(());
+        }
+        Command::Backup { dest } => {
+            backup_db(&cli.data, &dest)?;
+            println!("backed up database to {}", dest.display());
             return Ok(());
         }
         other => other,
     };
-    let token = if matches!(command, Command::Serve { .. }) {
+    let token = if let Some(t) = cli.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        t.to_owned()
+    } else if matches!(command, Command::Serve { .. }) {
         let (token, made) = load_or_create_token(&cli.token_file)?;
         if made {
             tracing::info!("made an access token in {}; `tide-server token` prints it", cli.token_file.display());
@@ -108,10 +169,16 @@ fn main() -> anyhow::Result<()> {
     } else {
         read_token(&cli.token_file)?
     };
-    let server = Server::open(&cli.data, token)?;
+    let config = ServerConfig {
+        history_versions: cli.history_versions,
+        trash_retention: Duration::from_secs(cli.trash_days.saturating_mul(24 * 3600)),
+    };
+    let server = Server::open_with_config(&cli.data, token, config)?;
 
     match command {
-        Command::Dav { .. } | Command::Token => unreachable!("handled above"),
+        Command::Dav { .. } | Command::Token | Command::Export { .. } | Command::Verify | Command::Backup { .. } => {
+            unreachable!("handled above")
+        }
         Command::Gc => {
             let (n, bytes) = server.gc()?;
             println!("removed {n} chunks, {} MiB", bytes / (1024 * 1024));

@@ -9,6 +9,12 @@ services:
   tide:
     image: ghcr.io/stonejing/tide-server:${TIDE_VERSION:-latest}
     restart: unless-stopped
+    environment:
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
+      TIDE_TOKEN: ${TIDE_TOKEN:-}
+      TIDE_HISTORY_VERSIONS: ${TIDE_HISTORY_VERSIONS:-10}
+      TIDE_TRASH_DAYS: ${TIDE_TRASH_DAYS:-30}
     ports:
       - "${TIDE_PORT:-127.0.0.1:18130}:18130"
     volumes:

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tide 分享</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M6 19c3-4 6-4 10 0s7 4 10 0v5H6z' fill='white'/%3E%3Cpath d='M6 13c3-4 6-4 10 0s7 4 10 0' stroke='white' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
+<style>
+:root {
+  --cjk: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Noto Sans CJK SC", sans-serif;
+  --sans: "Segoe UI", var(--cjk), -apple-system, system-ui, sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Consolas, Menlo, monospace;
+  --bg: #f7f8fa; --panel: #fff; --text: #1d2433; --muted: #6b7385; --line: #e6e8ee;
+  --accent: #2563eb; --accent-soft: #e8efff; --danger: #dc2626; --hover: #f2f4f8;
+  --shadow: 0 1px 2px rgba(16,24,40,.06), 0 4px 16px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #8b93a5; --line: #262c38;
+    --accent: #5b8cff; --accent-soft: #1d2a47; --danger: #f87171; --hover: #1e2330;
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.3);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
+button, input { font: inherit; color: inherit; }
+button, a.btn { cursor: pointer; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 14px; text-decoration: none; color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
+button:hover, a.btn:hover { background: var(--hover); }
+button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover, a.btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.hidden { display: none !important; }
+header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+.bar { max-width: 960px; margin: 0 auto; padding: 10px 16px; display: flex; align-items: center; gap: 12px; }
+.brand { font-weight: 650; font-size: 16px; display: flex; gap: 8px; align-items: center; }
+.spacer { flex: 1; }
+.meta { color: var(--muted); font-size: 13px; }
+main { max-width: 960px; margin: 0 auto; padding: 24px 16px; }
+.center-box { min-height: 75vh; display: grid; place-items: center; }
+.box { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; box-shadow: var(--shadow); }
+.box h1 { margin: 0 0 6px; font-size: 20px; display: flex; gap: 10px; align-items: center; word-break: break-word; }
+.box p { margin: 0 0 18px; color: var(--muted); }
+.box input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); margin-bottom: 12px; }
+.box .err { color: var(--danger); min-height: 1.4em; margin-bottom: 8px; font-size: 13px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+.tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 15px; flex: 1; }
+.crumbs a { color: var(--text); text-decoration: none; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+.crumbs a:hover { background: var(--hover); }
+.crumbs span { color: var(--muted); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 550; color: var(--muted); font-size: 12px; background: var(--panel); }
+tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: var(--hover); }
+td.name { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+td.name a { color: var(--text); text-decoration: none; display: inline-flex; gap: 10px; align-items: center; max-width: 100%; }
+td.name a span { overflow: hidden; text-overflow: ellipsis; }
+td.name a:hover span { color: var(--accent); }
+td.num, th.num { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ico { width: 20px; height: 20px; flex: none; }
+.empty { padding: 48px 16px; text-align: center; color: var(--muted); }
+.file-hero { padding: 32px 24px; text-align: center; }
+.file-hero h2 { margin: 12px 0 6px; font-size: 20px; word-break: break-word; }
+.file-hero .sub { color: var(--muted); margin-bottom: 20px; }
+.file-hero .acts { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+.pv { border-top: 1px solid var(--line); background: var(--bg); padding: 16px; text-align: center; }
+.pv img, .pv video { max-width: 100%; max-height: 70vh; border-radius: 6px; }
+.pv audio { width: min(480px, 100%); }
+.pv iframe { width: 100%; height: 75vh; border: 0; background: #fff; }
+.pv pre { text-align: left; margin: 0; padding: 16px; background: var(--panel); border-radius: 8px; overflow: auto; max-height: 70vh; font: 13px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 640px) { .hide-sm { display: none; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-folder" viewBox="0 0 24 24"><path fill="#f5b83d" d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.2h7A2.5 2.5 0 0 1 21 8.7v8.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M6.5 3h7l5 5v11.5A1.5 1.5 0 0 1 17 21H6.5A1.5 1.5 0 0 1 5 19.5v-15A1.5 1.5 0 0 1 6.5 3z M13.5 3v5h5"/></symbol>
+  <symbol id="i-logo" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2563eb"/><path d="M6 19c3-4 6-4 10 0s7 4 10 0v5H6z" fill="#fff"/><path d="M6 13c3-4 6-4 10 0s7 4 10 0" stroke="#fff" stroke-width="2.5" fill="none"/></symbol>
+</svg>
+
+<header><div class="bar">
+  <div class="brand"><svg class="ico" style="width:24px;height:24px"><use href="#i-logo"/></svg>Tide 分享</div>
+  <div class="spacer"></div>
+  <div class="meta" id="expInfo"></div>
+</div></header>
+
+<main>
+  <div id="stateView" class="center-box"><div class="box"><p id="stateText">加载中…</p></div></div>
+
+  <div id="lockView" class="center-box hidden">
+    <form id="unlockForm" class="box">
+      <h1><svg class="ico" style="width:26px;height:26px"><use href="#i-logo"/></svg>需要提取码</h1>
+      <p id="lockDesc">这个分享已加密，请输入提取码查看</p>
+      <input id="pwd" type="password" placeholder="提取码" autofocus>
+      <div class="err" id="lockErr"></div>
+      <button class="primary" type="submit" style="width:100%;justify-content:center">提取文件</button>
+    </form>
+  </div>
+
+  <div id="fileView" class="card hidden">
+    <div class="file-hero">
+      <svg class="ico" style="width:44px;height:44px"><use href="#i-file"/></svg>
+      <h2 id="fName"></h2>
+      <div class="sub" id="fMeta"></div>
+      <div class="acts">
+        <a id="fDown" class="btn primary" download>下载文件</a>
+        <a id="fOpen" class="btn hidden" target="_blank" rel="noopener">新标签页打开</a>
+      </div>
+    </div>
+    <div id="fPreview" class="pv hidden"></div>
+  </div>
+
+  <div id="dirView" class="hidden">
+    <div class="tools">
+      <nav class="crumbs" id="crumbs"></nav>
+      <a id="dirZip" class="btn primary">打包下载 ZIP</a>
+    </div>
+    <div class="card">
+      <table>
+        <thead><tr><th>名称</th><th class="num hide-sm">大小</th><th class="num hide-sm">修改时间</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="empty hidden" id="empty">这个文件夹是空的。</div>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtSize = (n) => {
+  if (n < 1024) return n + " B";
+  const u = ["KB", "MB", "GB", "TB"]; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return n.toFixed(n < 10 ? 1 : 0) + " " + u[i];
+};
+const fmtTime = (ms) => {
+  if (!ms) return "";
+  const d = new Date(ms), p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+const shareId = location.pathname.replace(/^\/s\//, "").split("/")[0];
+const base = "/s/" + encodeURIComponent(shareId);
+let rootName = "";
+let curDir = "";
+
+function showOnly(id) {
+  for (const k of ["stateView", "lockView", "fileView", "dirView"]) $(k).classList.toggle("hidden", k !== id);
+}
+
+function extOf(name) {
+  const m = name.toLowerCase().match(/\.([^.]+)$/);
+  return m ? m[1] : "";
+}
+
+async function renderPreview(name, url, bytes) {
+  const ext = extOf(name);
+  const pv = $("fPreview");
+  pv.innerHTML = "";
+  pv.classList.add("hidden");
+  const img = "png jpg jpeg gif webp avif svg bmp ico".split(" ");
+  const vid = "mp4 m4v webm mov mkv".split(" ");
+  const aud = "mp3 m4a flac wav ogg opus aac".split(" ");
+  const txt = "txt md log csv json toml yaml yml ini rs py js ts c cpp h go java sh sql css xml html".split(" ");
+  if (img.includes(ext)) {
+    pv.innerHTML = `<img src="${url}" alt="${esc(name)}">`;
+    pv.classList.remove("hidden");
+  } else if (vid.includes(ext)) {
+    pv.innerHTML = `<video src="${url}" controls playsinline></video>`;
+    pv.classList.remove("hidden");
+  } else if (aud.includes(ext)) {
+    pv.innerHTML = `<audio src="${url}" controls></audio>`;
+    pv.classList.remove("hidden");
+  } else if (ext === "pdf") {
+    pv.innerHTML = `<iframe src="${url}" title="${esc(name)}"></iframe>`;
+    pv.classList.remove("hidden");
+  } else if (txt.includes(ext) && bytes <= 2 * 1024 * 1024) {
+    try {
+      const r = await fetch(url, { credentials: "same-origin" });
+      if (r.ok) {
+        pv.innerHTML = `<pre>${esc(await r.text())}</pre>`;
+        pv.classList.remove("hidden");
+      }
+    } catch {}
+  }
+}
+
+async function loadDir(sub) {
+  curDir = sub;
+  const parts = sub ? sub.split("/") : [];
+  let cHtml = `<a data-dir="">${esc(rootName || "分享文件夹")}</a>`;
+  parts.forEach((p, i) => {
+    cHtml += `<span>/</span><a data-dir="${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</a>`;
+  });
+  $("crumbs").innerHTML = cHtml;
+  $("dirZip").href = `${base}/zip${sub ? "?dir=" + encodeURIComponent(sub) : ""}`;
+  const res = await fetch(`${base}/list?dir=${encodeURIComponent(sub)}`, { credentials: "same-origin" });
+  if (res.status === 401) { showOnly("lockView"); return; }
+  if (!res.ok) { $("stateText").textContent = "加载失败，分享可能已被撤销或过期"; showOnly("stateView"); return; }
+  const data = await res.json();
+  let html = "";
+  const join = (n) => (sub ? sub + "/" : "") + n;
+  for (const f of data.folders) {
+    html += `<tr><td class="name"><a href="#" data-dir="${esc(join(f.name))}"><svg class="ico"><use href="#i-folder"/></svg><span>${esc(f.name)}</span></a></td>
+      <td class="num hide-sm">${f.files ? `${f.files} 个文件 · ${fmtSize(f.size)}` : "空文件夹"}</td>
+      <td class="num hide-sm">${fmtTime(f.mtime)}</td>
+      <td class="num"><a class="btn" style="padding:3px 10px;font-size:12px" href="${base}/zip?dir=${encodeURIComponent(join(f.name))}">ZIP</a></td></tr>`;
+  }
+  for (const f of data.files) {
+    const p = join(f.name);
+    const dl = `${base}/file?path=${encodeURIComponent(p)}`;
+    const inline = `${dl}&inline=1`;
+    html += `<tr><td class="name"><a href="${inline}" target="_blank" rel="noopener"><svg class="ico"><use href="#i-file"/></svg><span>${esc(f.name)}</span></a></td>
+      <td class="num hide-sm">${fmtSize(f.size)}</td>
+      <td class="num hide-sm">${fmtTime(f.mtime)}</td>
+      <td class="num"><a class="btn" style="padding:3px 10px;font-size:12px" href="${dl}" download>下载</a></td></tr>`;
+  }
+  $("rows").innerHTML = html;
+  $("empty").classList.toggle("hidden", html !== "");
+  showOnly("dirView");
+}
+
+$("crumbs").onclick = (e) => { const a = e.target.closest("a[data-dir]"); if (a) { e.preventDefault(); loadDir(a.dataset.dir); } };
+$("rows").onclick = (e) => { const a = e.target.closest("a[data-dir]"); if (a) { e.preventDefault(); loadDir(a.dataset.dir); } };
+
+async function boot() {
+  const res = await fetch(`${base}/info`, { credentials: "same-origin" });
+  if (res.status === 404) { $("stateText").textContent = "分享链接不存在或已被取消。"; showOnly("stateView"); return; }
+  if (res.status === 410) { $("stateText").textContent = "这个分享链接已过期。"; showOnly("stateView"); return; }
+  if (!res.ok) { $("stateText").textContent = "无法打开这个分享。"; showOnly("stateView"); return; }
+  const info = await res.json();
+  document.title = (info.name ? info.name + " - " : "") + "Tide 分享";
+  $("expInfo").textContent = info.expires_at ? "有效期至 " + fmtTime(info.expires_at) : "永久有效";
+  if (info.locked) {
+    $("lockDesc").textContent = info.name ? `「${info.name}」已加密，请输入提取码查看` : "这个分享已加密，请输入提取码查看";
+    showOnly("lockView");
+    return;
+  }
+  if (info.is_dir) {
+    rootName = info.name;
+    await loadDir("");
+  } else {
+    $("fName").textContent = info.name;
+    $("fMeta").textContent = `${fmtSize(info.size || 0)}${info.mtime ? " · 更新于 " + fmtTime(info.mtime) : ""}`;
+    $("fDown").href = `${base}/file`;
+    $("fOpen").href = `${base}/file?inline=1`;
+    $("fOpen").classList.remove("hidden");
+    showOnly("fileView");
+    renderPreview(info.name, `${base}/file?inline=1`, info.size || 0);
+  }
+}
+
+$("unlockForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("lockErr").textContent = "";
+  const res = await fetch(`${base}/unlock`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: $("pwd").value }),
+  });
+  if (!res.ok) { $("lockErr").textContent = "提取码不对"; return; }
+  $("pwd").value = "";
+  boot();
+};
+
+boot();
+</script>
+</body>
+</html>

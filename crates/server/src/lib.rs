@@ -6,7 +6,8 @@
 //! - `chunks/ab/<hash>`: chunk bodies, named by their BLAKE3
 //! - `chunks/tmp/`: uploads being received
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,16 +28,40 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 pub mod dav;
+pub mod share;
 mod ts;
 mod web;
+mod zip;
 
-/// Replaced versions kept per file (the current one not counted).
+/// Default replaced versions kept per file (the current one not counted).
 pub const HISTORY_VERSIONS: i64 = 10;
-/// How long a deleted file (all its versions) stays in the trash.
+/// Default duration a deleted file (all its versions) stays in the trash.
 pub const TRASH_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Unreferenced chunks younger than this survive GC: a client may have
 /// uploaded them and not committed yet.
 pub const CHUNK_GRACE: Duration = Duration::from_secs(24 * 3600);
+
+/// Runtime retention settings for [`Server`].
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub history_versions: i64,
+    pub trash_retention: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self { history_versions: HISTORY_VERSIONS, trash_retention: TRASH_RETENTION }
+    }
+}
+
+/// Summary returned by [`verify_store`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub files_checked: u64,
+    pub chunks_checked: u64,
+    pub missing_chunks: Vec<String>,
+    pub corrupt_chunks: Vec<String>,
+}
 
 /// Reads the access token, making one first if the file is not there yet.
 /// Returns whether it was made.
@@ -90,11 +115,20 @@ pub struct Server {
     locks: Mutex<dav::Locks>,
     /// How the TS videos last played are cut, by content hash.
     ts_cuts: Mutex<VecDeque<(String, Arc<Vec<ts::Piece>>)>>,
+    /// Active chunked web uploads, keyed by upload ID.
+    uploads: Mutex<HashMap<String, web::UploadSession>>,
+    history_versions: i64,
+    trash_retention: Duration,
 }
 
 impl Server {
     pub fn open(data_dir: &Path, token: String) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_config(data_dir, token, ServerConfig::default())
+    }
+
+    pub fn open_with_config(data_dir: &Path, token: String, config: ServerConfig) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(token.len() >= 16, "the token must be at least 16 characters");
+        let history_versions = config.history_versions.max(0);
         let chunks_dir = data_dir.join("chunks");
         std::fs::create_dir_all(chunks_dir.join("tmp"))
             .with_context(|| format!("creating {}", chunks_dir.display()))?;
@@ -103,6 +137,10 @@ impl Server {
             let _ = std::fs::remove_file(entry?.path());
         }
         let conn = open_db(&data_dir.join("tide.db"))?;
+        conn.execute(
+            "INSERT INTO meta(k, v) VALUES('history_versions', ?1) ON CONFLICT(k) DO UPDATE SET v = ?1",
+            [history_versions],
+        )?;
         let seq = current_seq(&conn)?;
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
@@ -116,11 +154,22 @@ impl Server {
             nonce: AtomicU64::new(0),
             locks: Mutex::default(),
             ts_cuts: Mutex::default(),
+            uploads: Mutex::default(),
+            history_versions,
+            trash_retention: config.trash_retention,
         }))
     }
 
-    fn chunk_path(&self, hash: &str) -> PathBuf {
+    pub(crate) fn chunk_path(&self, hash: &str) -> PathBuf {
         self.chunks_dir.join(&hash[..2]).join(hash)
+    }
+
+    pub(crate) fn history_versions(&self) -> i64 {
+        self.history_versions
+    }
+
+    pub(crate) fn trash_days(&self) -> u64 {
+        self.trash_retention.as_secs() / (24 * 3600)
     }
 
     /// Accepts the token as `Authorization: Bearer` (clients) or the session
@@ -185,7 +234,7 @@ impl Server {
                          SELECT rowid, row_number() OVER (PARTITION BY path ORDER BY version DESC) AS n
                          FROM history)
                      WHERE n > ?1)",
-                [HISTORY_VERSIONS],
+                [self.history_versions],
             )?;
             // Deleted files whose deletion (their last archived version) is old.
             tx.execute(
@@ -193,7 +242,7 @@ impl Server {
                      SELECT f.path FROM files f JOIN history h ON h.path = f.path
                      WHERE f.deleted = 1
                      GROUP BY f.path HAVING max(h.replaced_at) < ?1)",
-                [now - TRASH_RETENTION.as_millis() as i64],
+                [now - self.trash_retention.as_millis() as i64],
             )?;
             let mut live = HashSet::new();
             for table in ["SELECT chunks FROM files WHERE deleted = 0", "SELECT chunks FROM history"] {
@@ -232,8 +281,134 @@ impl Server {
                 bytes += size;
             }
         }
+        // Drop abandoned chunked uploads older than CHUNK_GRACE.
+        let cutoff = now - CHUNK_GRACE.as_millis() as i64;
+        let stale: Vec<PathBuf> = {
+            let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stale = Vec::new();
+            ups.retain(|_, u| {
+                if u.touched < cutoff {
+                    stale.push(u.tmp.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            stale
+        };
+        for p in stale {
+            let _ = std::fs::remove_file(p);
+        }
         Ok((doomed.len() as u64, bytes))
     }
+}
+
+/// Exports all live files from `data_dir` as plain files into `dest`.
+/// Safe to run offline or while the server is running (read-only access to DB & chunks).
+pub fn export_files(data_dir: &Path, dest: &Path) -> anyhow::Result<(u64, u64)> {
+    let db_path = data_dir.join("tide.db");
+    anyhow::ensure!(db_path.exists(), "database not found at {}", db_path.display());
+    let conn = open_db(&db_path)?;
+    let chunks_dir = data_dir.join("chunks");
+    std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
+
+    let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM files WHERE deleted = 0 ORDER BY path"))?;
+    let entries = stmt.query_map([], row_entry)?.collect::<Result<Vec<_>, _>>()?;
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for entry in entries {
+        anyhow::ensure!(valid_path(&entry.path), "refusing unsafe path in index: {}", entry.path);
+        let mut target = dest.to_path_buf();
+        for part in entry.path.split('/') {
+            target.push(part);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut out = std::fs::File::create(&target).with_context(|| format!("creating {}", target.display()))?;
+        let mut hasher = blake3::Hasher::new();
+        for c in &entry.chunks {
+            let cp = chunks_dir.join(&c.h[..2]).join(&c.h);
+            let data = std::fs::read(&cp).with_context(|| format!("reading chunk {} for {}", c.h, entry.path))?;
+            hasher.update(&data);
+            out.write_all(&data).with_context(|| format!("writing {}", target.display()))?;
+        }
+        anyhow::ensure!(
+            hasher.finalize().to_hex().as_str() == entry.hash,
+            "checksum mismatch while exporting {}",
+            entry.path
+        );
+        if entry.mtime > 0 {
+            let ts = UNIX_EPOCH + Duration::from_millis(entry.mtime as u64);
+            let _ = out.set_modified(ts);
+        }
+        files += 1;
+        bytes += entry.size;
+    }
+    Ok((files, bytes))
+}
+
+/// Checks that every chunk referenced by live files, history, and the chunk
+/// index exists on disk and matches its BLAKE3 hash.
+pub fn verify_store(data_dir: &Path) -> anyhow::Result<VerifyReport> {
+    let db_path = data_dir.join("tide.db");
+    anyhow::ensure!(db_path.exists(), "database not found at {}", db_path.display());
+    let conn = open_db(&db_path)?;
+    let chunks_dir = data_dir.join("chunks");
+
+    let mut needed = HashSet::new();
+    let files_checked: u64 = conn.query_row("SELECT count(*) FROM files WHERE deleted = 0", [], |r| r.get::<_, i64>(0))? as u64;
+    for sql in ["SELECT chunks FROM files WHERE deleted = 0", "SELECT chunks FROM history"] {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            for c in serde_json::from_str::<Vec<ChunkRef>>(&text)? {
+                needed.insert(c.h);
+            }
+        }
+    }
+    let mut stmt = conn.prepare("SELECT hash FROM chunks")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        needed.insert(row?);
+    }
+
+    let mut report = VerifyReport { files_checked, ..Default::default() };
+    let mut hashes: Vec<String> = needed.into_iter().collect();
+    hashes.sort();
+    for hash in hashes {
+        report.chunks_checked += 1;
+        if !is_hash(&hash) {
+            report.corrupt_chunks.push(hash);
+            continue;
+        }
+        let path = chunks_dir.join(&hash[..2]).join(&hash);
+        match std::fs::read(&path) {
+            Ok(data) => {
+                if blake3::hash(&data).to_hex().as_str() != hash {
+                    report.corrupt_chunks.push(hash);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => report.missing_chunks.push(hash),
+            Err(e) => return Err(e).with_context(|| format!("reading chunk {}", path.display())),
+        }
+    }
+    Ok(report)
+}
+
+/// Creates a consistent online hot backup of `tide.db` using SQLite `VACUUM INTO`.
+/// Safe to run while `tide-server` is serving traffic.
+pub fn backup_db(data_dir: &Path, dest: &Path) -> anyhow::Result<()> {
+    let db_path = data_dir.join("tide.db");
+    anyhow::ensure!(db_path.exists(), "database not found at {}", db_path.display());
+    anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let conn = open_db(&db_path)?;
+    let dest_str = dest.to_str().context("backup path must be valid UTF-8")?;
+    conn.execute("VACUUM INTO ?1", [dest_str])
+        .with_context(|| format!("backing up database to {}", dest.display()))?;
+    Ok(())
 }
 
 /// Compares in constant time.
@@ -281,6 +456,14 @@ fn open_db(path: &Path) -> anyhow::Result<Connection> {
             dir TEXT NOT NULL,
             read_only INTEGER NOT NULL,
             created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS shares(
+            id TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            is_dir INTEGER NOT NULL,
+            password_hash TEXT,
+            expires_at INTEGER,
+            created_at INTEGER NOT NULL,
+            downloads INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
          INSERT OR IGNORE INTO meta VALUES('seq', 0);",
     )?;
@@ -338,10 +521,14 @@ fn archive(conn: &Connection, old: &Entry) -> rusqlite::Result<()> {
             now_ms()
         ],
     )?;
+    let keep: i64 = conn
+        .query_row("SELECT v FROM meta WHERE k = 'history_versions'", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(HISTORY_VERSIONS);
     conn.execute(
         "DELETE FROM history WHERE path = ?1 AND version NOT IN (
              SELECT version FROM history WHERE path = ?1 ORDER BY version DESC LIMIT ?2)",
-        params![old.path, HISTORY_VERSIONS],
+        params![old.path, keep],
     )?;
     Ok(())
 }
@@ -393,6 +580,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/commit", post(commit))
         .route("/api/delete", post(delete))
         .merge(web::routes())
+        .merge(share::routes())
         .merge(dav::routes())
         // Commit bodies list every chunk of a file: ~80 bytes per MiB.
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))

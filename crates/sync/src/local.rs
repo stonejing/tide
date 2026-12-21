@@ -12,6 +12,177 @@ use tide_proto::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, ChunkRef, valid_path};
 
 /// Prefix of the temporary files downloads are written to.
 pub const TMP_PREFIX: &str = ".tide-tmp-";
+/// Optional per-folder ignore file (gitignore-style patterns).
+pub const IGNORE_FILE: &str = ".tideignore";
+
+#[derive(Clone, Debug)]
+struct IgnoreRule {
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    path_match: bool,
+}
+
+/// Custom ignore patterns loaded from `.tideignore` in the sync root.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+}
+
+impl IgnoreRules {
+    /// Loads `.tideignore` from `root`, if present.
+    pub fn load(root: &Path) -> Self {
+        match fs::read_to_string(root.join(IGNORE_FILE)) {
+            Ok(text) => Self::parse(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut rules = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match line.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, line),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let dir_only = rest.ends_with('/');
+            let rest = rest.trim_end_matches('/');
+            let (anchored, rest) = match rest.strip_prefix('/') {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let path_match = anchored || rest.contains('/');
+            rules.push(IgnoreRule {
+                pattern: rest.to_lowercase(),
+                negated,
+                dir_only,
+                path_match,
+            });
+        }
+        Self { rules }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Evaluates `.tideignore` rules for a single relative `/`-separated path.
+    fn matches_one(&self, rel_lower: &str, is_dir: bool) -> bool {
+        let name = rel_lower.rsplit('/').next().unwrap_or(rel_lower);
+        let mut matched = false;
+        for r in &self.rules {
+            if r.dir_only && !is_dir {
+                continue;
+            }
+            let hit = if r.path_match {
+                glob_match(&r.pattern, rel_lower)
+            } else {
+                glob_match(&r.pattern, name)
+            };
+            if hit {
+                matched = !r.negated;
+            }
+        }
+        matched
+    }
+
+    /// Returns whether `rel` (relative, `/`-separated) is ignored by `.tideignore`
+    /// (including when any ancestor directory is ignored).
+    pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() || rel.is_empty() {
+            return false;
+        }
+        let lower = rel.replace('\\', "/").to_lowercase();
+        let lower = lower.trim_matches('/');
+        // If any parent directory is ignored, everything beneath it is ignored.
+        for (idx, ch) in lower.char_indices() {
+            if ch == '/' && self.matches_one(&lower[..idx], true) {
+                return true;
+            }
+        }
+        self.matches_one(lower, is_dir)
+    }
+}
+
+/// Glob matching supporting `*` (non-`/`), `?` (single non-`/`), and `**` (any).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_rec(&p, &t)
+}
+
+fn glob_rec(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    while pi < p.len() {
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            // Collapse consecutive `*` and optional following `/`.
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            if pi < p.len() && p[pi] == '/' {
+                // `**/` matches zero or more leading path segments.
+                if glob_rec(&p[pi + 1..], &t[ti..]) {
+                    return true;
+                }
+                while ti < t.len() {
+                    if t[ti] == '/' && glob_rec(&p[pi + 1..], &t[ti + 1..]) {
+                        return true;
+                    }
+                    ti += 1;
+                }
+                return false;
+            }
+            if pi == p.len() {
+                return true;
+            }
+            for k in ti..=t.len() {
+                if glob_rec(&p[pi..], &t[k..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p[pi] == '*' {
+            pi += 1;
+            let mut k = ti;
+            loop {
+                if glob_rec(&p[pi..], &t[k..]) {
+                    return true;
+                }
+                if k >= t.len() || t[k] == '/' {
+                    return false;
+                }
+                k += 1;
+            }
+        }
+        if ti >= t.len() {
+            return false;
+        }
+        if p[pi] == '?' {
+            if t[ti] == '/' {
+                return false;
+            }
+            pi += 1;
+            ti += 1;
+        } else if p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else {
+            return false;
+        }
+    }
+    ti == t.len()
+}
 
 #[derive(Clone, Debug)]
 pub struct LocalFile {
@@ -77,12 +248,34 @@ pub fn stat(root: &Path, rel: &str) -> Option<(u64, i64)> {
 }
 
 pub fn scan(root: &Path) -> anyhow::Result<Scan> {
+    let ignore = IgnoreRules::load(root);
+    scan_with_ignore(root, &ignore)
+}
+
+pub fn scan_with_ignore(root: &Path, ignore: &IgnoreRules) -> anyhow::Result<Scan> {
     let mut out = Scan { files: Vec::new(), dirs: Vec::new(), skipped: Vec::new(), incomplete: false };
     let walker = walkdir::WalkDir::new(root)
         .sort_by_file_name()
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || e.file_name().to_str().is_none_or(|n| !ignored(n)));
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_name().to_str().is_some_and(ignored) {
+                return false;
+            }
+            if !ignore.is_empty()
+                && let Ok(rel) = e.path().strip_prefix(root)
+                && let Some(rel_str) = rel.to_str()
+            {
+                let rel_slash = rel_str.replace('\\', "/");
+                if ignore.is_ignored(&rel_slash, e.file_type().is_dir()) {
+                    return false;
+                }
+            }
+            true
+        });
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,

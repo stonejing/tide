@@ -57,6 +57,7 @@ pub struct Password {
     /// The folder it gives access to; empty for everything.
     pub dir: String,
     pub read_only: bool,
+    pub created: i64,
 }
 
 impl Passwords {
@@ -67,34 +68,48 @@ impl Passwords {
 
     /// Makes a password and returns it; only its hash is kept.
     pub fn add(&self, name: &str, dir: &str, read_only: bool) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-            "the name may only have letters, digits, '-', '_' and '.'"
-        );
-        let dir = dir.trim_matches('/');
-        anyhow::ensure!(dir.is_empty() || valid_path(dir), "bad folder: {dir}");
-        let mut bytes = [0u8; 24];
-        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("getting random bytes: {e}"))?;
-        // 24 letters and digits without look-alikes: 120 bits.
-        let letters = b"abcdefghijkmnpqrstuvwxyz23456789";
-        let password: String = bytes.iter().map(|b| letters[(b & 31) as usize] as char).collect();
-        let added = self.0.execute(
-            "INSERT OR IGNORE INTO dav_passwords(name, hash, dir, read_only, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, password_hash(&password), dir, read_only, now_ms()],
-        )?;
-        anyhow::ensure!(added == 1, "there is already a password named {name}; remove it first");
-        Ok(password)
+        add_password_in(&self.0, name, dir, read_only)
     }
 
     pub fn list(&self) -> anyhow::Result<Vec<Password>> {
-        let mut stmt = self.0.prepare("SELECT name, dir, read_only FROM dav_passwords ORDER BY name")?;
-        let rows = stmt.query_map([], |r| Ok(Password { name: r.get(0)?, dir: r.get(1)?, read_only: r.get(2)? }))?;
-        rows.collect::<Result<_, _>>().context("reading the passwords")
+        list_passwords_in(&self.0)
     }
 
     pub fn remove(&self, name: &str) -> anyhow::Result<bool> {
-        Ok(self.0.execute("DELETE FROM dav_passwords WHERE name = ?1", [name])? > 0)
+        remove_password_in(&self.0, name)
     }
+}
+
+pub(crate) fn add_password_in(conn: &Connection, name: &str, dir: &str, read_only: bool) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "the name may only have letters, digits, '-', '_' and '.'"
+    );
+    let dir = dir.trim_matches('/');
+    anyhow::ensure!(dir.is_empty() || valid_path(dir), "bad folder: {dir}");
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("getting random bytes: {e}"))?;
+    // 24 letters and digits without look-alikes: 120 bits.
+    let letters = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let password: String = bytes.iter().map(|b| letters[(b & 31) as usize] as char).collect();
+    let added = conn.execute(
+        "INSERT OR IGNORE INTO dav_passwords(name, hash, dir, read_only, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, password_hash(&password), dir, read_only, now_ms()],
+    )?;
+    anyhow::ensure!(added == 1, "there is already a password named {name}; remove it first");
+    Ok(password)
+}
+
+pub(crate) fn list_passwords_in(conn: &Connection) -> anyhow::Result<Vec<Password>> {
+    let mut stmt = conn.prepare("SELECT name, dir, read_only, created FROM dav_passwords ORDER BY name")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Password { name: r.get(0)?, dir: r.get(1)?, read_only: r.get(2)?, created: r.get(3)? })
+    })?;
+    rows.collect::<Result<_, _>>().context("reading the passwords")
+}
+
+pub(crate) fn remove_password_in(conn: &Connection, name: &str) -> anyhow::Result<bool> {
+    Ok(conn.execute("DELETE FROM dav_passwords WHERE name = ?1", [name])? > 0)
 }
 
 /// A plain hash will do: the passwords are random, so there is no guessing.

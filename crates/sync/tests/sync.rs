@@ -464,3 +464,43 @@ fn a_running_pass_is_shown_and_can_be_paused() {
     assert!(!s.recent.iter().any(|e| e.kind == EventKind::Error));
     h.stop();
 }
+
+#[test]
+fn tideignore_filters_and_protects_existing_files() {
+    let s = server();
+    let (mut a, mut b) = (client(&s, "A"), client(&s, "B"));
+
+    // First sync a file that will later be ignored: adding it to `.tideignore`
+    // must NOT delete it from the server or the other client.
+    a.write("legacy.log", b"keep on server");
+    a.write("keep.txt", b"hello");
+    assert_eq!(a.sync().uploaded, 2);
+    assert_eq!(b.sync().downloaded, 2);
+
+    // Now add `.tideignore` with dir rules, wildcards, anchored rules, and negation.
+    a.write(
+        ".tideignore",
+        b"# build and dependencies\nnode_modules/\n*.log\n!important.log\n/dist/\n",
+    );
+    a.write("node_modules/pkg/index.js", b"ignored");
+    a.write("app/node_modules/a.js", b"ignored nested");
+    a.write("debug.log", b"ignored log");
+    a.write("important.log", b"kept by negation");
+    a.write("dist/bundle.js", b"ignored root dist");
+    a.write("sub/dist/bundle.js", b"kept nested dist");
+
+    let up = a.sync();
+    // Only `.tideignore`, `important.log`, and `sub/dist/bundle.js` upload;
+    // `legacy.log` is NOT deleted on the server.
+    assert_eq!(up.uploaded, 3, "unexpected upload count");
+    assert_eq!(up.deleted, 0, "ignored file must not be deleted on server");
+
+    let down = b.sync();
+    assert_eq!(down.downloaded, 3);
+    assert_eq!(b.read("important.log").as_deref(), Some(b"kept by negation".as_slice()));
+    assert_eq!(b.read("sub/dist/bundle.js").as_deref(), Some(b"kept nested dist".as_slice()));
+    assert_eq!(b.read("legacy.log").as_deref(), Some(b"keep on server".as_slice()));
+    assert!(b.read("debug.log").is_none());
+    assert!(b.read("node_modules/pkg/index.js").is_none());
+    assert!(b.read("dist/bundle.js").is_none());
+}

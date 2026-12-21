@@ -233,6 +233,11 @@ impl Engine {
 
     fn apply_remote(&mut self, remote: &Entry) -> anyhow::Result<()> {
         let key = path_key(&remote.path);
+        let ignore = local::IgnoreRules::load(&self.root);
+        if ignore.is_ignored(&remote.path, false) {
+            self.state.remove(&key)?;
+            return Ok(());
+        }
         let base = self.state.get(&key)?;
         if base.as_ref().is_some_and(|b| b.version >= remote.version) {
             return Ok(()); // Already have it (often our own commit).
@@ -367,7 +372,8 @@ impl Engine {
     /// Returns whether a commit conflicted (the caller pulls again).
     fn push(&mut self) -> anyhow::Result<bool> {
         self.progress.begin();
-        let scan = local::scan(&self.root)?;
+        let ignore = local::IgnoreRules::load(&self.root);
+        let scan = local::scan_with_ignore(&self.root, &ignore)?;
         let bases: HashMap<String, Base> = self.state.all()?.into_iter().collect();
         // A folder that suddenly holds nothing is far more often an unplugged
         // drive or a broken mount than a deliberate wipe.
@@ -457,8 +463,8 @@ impl Engine {
             if seen.contains(key) {
                 continue;
             }
-            if self.map.excludes_local(&base.path) {
-                // Now another folder's: forget it here, delete nothing.
+            if self.map.excludes_local(&base.path) || ignore.is_ignored(&base.path, false) {
+                // Now another folder's or ignored by `.tideignore`: forget it here, delete nothing.
                 self.state.remove(key)?;
                 continue;
             }

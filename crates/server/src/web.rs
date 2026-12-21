@@ -2,8 +2,9 @@
 //! sync API: browse, download, upload, new folders, move and rename, delete,
 //! history, trash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,10 +18,26 @@ use futures_util::StreamExt;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tide_proto::*;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::dav::{self, serve};
+use crate::zip::{ZipItem, stream_zip};
 use crate::{ApiError, ApiResult, ENTRY_COLS, Server, commit_entry, entry_by_key, now_ms, row_entry, same, ts};
+
+/// Default part size for chunked web uploads (4 MiB — safely below Cloudflare's
+/// 100 MB proxy cap while keeping memory usage low).
+const UPLOAD_PART_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_PART_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct UploadSession {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub base: Option<i64>,
+    pub tmp: PathBuf,
+    pub received: u64,
+    pub touched: i64,
+}
 
 const INDEX: &str = include_str!("../web/index.html");
 /// hls.js 1.7.5 (Apache-2.0, see web/hls.LICENSE), which plays TS videos.
@@ -36,15 +53,25 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         .route("/api/logout", post(logout))
         .route("/api/stats", get(stats))
         .route("/api/list", get(list))
+        .route("/api/search", get(search))
         .route("/api/file", get(download))
+        .route("/api/zip", get(zip_dir).post(zip_batch))
         .route("/api/playlist", get(playlist))
         .route("/api/upload", put(upload))
+        .route("/api/upload/init", post(upload_init))
+        .route("/api/upload/part", put(upload_part))
+        .route("/api/upload/finish", post(upload_finish))
+        .route("/api/upload/abort", post(upload_abort))
         .route("/api/remove", post(remove))
         .route("/api/mkdir", post(mkdir))
         .route("/api/move", post(move_to))
         .route("/api/history", get(history))
         .route("/api/restore", post(restore))
         .route("/api/trash", get(trash))
+        .route("/api/trash/purge", post(trash_purge))
+        .route("/api/gc", post(run_gc))
+        .route("/api/dav/passwords", get(dav_list).post(dav_add))
+        .route("/api/dav/passwords/remove", post(dav_remove))
 }
 
 async fn index() -> impl IntoResponse {
@@ -105,18 +132,35 @@ struct Stats {
     bytes: i64,
     stored: i64,
     seq: i64,
+    history_versions: i64,
+    trash_days: u64,
+    shares: i64,
+    dav_passwords: i64,
 }
 
 async fn stats(State(s): State<Arc<Server>>, headers: HeaderMap) -> ApiResult<Json<Stats>> {
     s.check(&headers)?;
-    s.with_db(|conn| {
+    let history_versions = s.history_versions();
+    let trash_days = s.trash_days();
+    s.with_db(move |conn| {
         let (files, bytes) = conn.query_row(
             "SELECT count(*), coalesce(sum(size), 0) FROM files WHERE deleted = 0",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let stored = conn.query_row("SELECT coalesce(sum(size), 0) FROM chunks", [], |r| r.get(0))?;
-        Ok(Json(Stats { files, bytes, stored, seq: crate::current_seq(conn)? }))
+        let shares = conn.query_row("SELECT count(*) FROM shares", [], |r| r.get(0))?;
+        let dav_passwords = conn.query_row("SELECT count(*) FROM dav_passwords", [], |r| r.get(0))?;
+        Ok(Json(Stats {
+            files,
+            bytes,
+            stored,
+            seq: crate::current_seq(conn)?,
+            history_versions,
+            trash_days,
+            shares,
+            dav_passwords,
+        }))
     })
     .await
 }
@@ -128,11 +172,11 @@ struct DirQuery {
 }
 
 #[derive(Serialize, Default)]
-struct Folder {
-    name: String,
-    files: u64,
-    size: u64,
-    mtime: i64,
+pub(crate) struct Folder {
+    pub name: String,
+    pub files: u64,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 #[derive(Serialize)]
@@ -163,7 +207,7 @@ fn like_prefix(dir: &str) -> String {
 }
 
 /// The live files under `dir` (all of them for the root).
-fn files_under(conn: &rusqlite::Connection, dir: &str) -> rusqlite::Result<Vec<Entry>> {
+pub(crate) fn files_under(conn: &rusqlite::Connection, dir: &str) -> rusqlite::Result<Vec<Entry>> {
     let rows = if dir.is_empty() {
         let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM files WHERE deleted = 0"))?;
         stmt.query_map([], row_entry)?.collect::<Result<Vec<_>, _>>()?
@@ -178,7 +222,7 @@ fn files_under(conn: &rusqlite::Connection, dir: &str) -> rusqlite::Result<Vec<E
     Ok(rows.into_iter().filter(|e| dir.is_empty() || e.path.starts_with(&prefix)).collect())
 }
 
-fn clean_dir(dir: &str) -> ApiResult<String> {
+pub(crate) fn clean_dir(dir: &str) -> ApiResult<String> {
     let dir = dir.trim_matches('/');
     if !dir.is_empty() && !valid_path(dir) {
         return Err(ApiError::BadRequest("bad folder".into()));
@@ -466,8 +510,16 @@ impl Server {
 
         let server = self.clone();
         let tmp2 = tmp.clone();
-        let result = tokio::task::spawn_blocking(move || -> ApiResult<Content> {
-            let file = std::fs::File::open(&tmp2)?;
+        let result = server.ingest_file(tmp2).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result
+    }
+
+    /// Cuts an already-spooled file into FastCDC chunks and stores them.
+    pub(crate) async fn ingest_file(self: &Arc<Self>, file_path: PathBuf) -> ApiResult<Content> {
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Content> {
+            let file = std::fs::File::open(&file_path)?;
             let mut whole = blake3::Hasher::new();
             let mut chunks = Vec::new();
             let mut size = 0u64;
@@ -482,9 +534,7 @@ impl Server {
             Ok(Content { size, hash: whole.finalize().to_hex().to_string(), chunks })
         })
         .await
-        .map_err(|e| ApiError::Internal(e.into()));
-        let _ = tokio::fs::remove_file(&tmp).await;
-        result?
+        .map_err(|e| ApiError::Internal(e.into()))?
     }
 
     /// Stores a chunk unless the index has it (blocking).
@@ -705,4 +755,476 @@ async fn trash(State(s): State<Arc<Server>>, headers: HeaderMap) -> ApiResult<Js
         Ok(Json(rows.collect::<Result<Vec<_>, _>>()?))
     })
     .await
+}
+
+// ---- global search ----
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Serialize)]
+struct SearchFolder {
+    name: String,
+    path: String,
+    files: u64,
+    size: u64,
+    mtime: i64,
+}
+
+#[derive(Serialize)]
+struct SearchResp {
+    query: String,
+    folders: Vec<SearchFolder>,
+    files: Vec<FileItem>,
+}
+
+async fn search(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> ApiResult<Json<SearchResp>> {
+    s.check(&headers)?;
+    let query = q.q.trim().to_owned();
+    if query.is_empty() {
+        return Ok(Json(SearchResp { query, folders: Vec::new(), files: Vec::new() }));
+    }
+    let needle = query.to_lowercase();
+    s.with_db(move |conn| {
+        let mut dir_stats: BTreeMap<String, (u64, u64, i64)> = BTreeMap::new();
+        let mut files = Vec::new();
+        let mut stmt = conn.prepare("SELECT path, version, size, mtime FROM files WHERE deleted = 0 ORDER BY path")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows {
+            let (path, version, size, mtime) = row?;
+            // Accumulate parent directory stats so matching folders show counts/sizes.
+            let mut cur = path.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                let e = dir_stats.entry(parent.to_owned()).or_insert((0, 0, 0));
+                e.0 += 1;
+                e.1 += size;
+                e.2 = e.2.max(mtime);
+                cur = parent;
+            }
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            if path.to_lowercase().contains(&needle) && files.len() < 200 {
+                files.push(FileItem { name: name.to_owned(), path, size, mtime, version });
+            }
+        }
+        // Include empty folders created via web/WebDAV.
+        let mut empty_stmt = conn.prepare("SELECT path, created FROM dav_dirs")?;
+        for row in empty_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (path, created) = row?;
+            dir_stats.entry(path).or_insert((0, 0, created));
+        }
+        let mut folders = Vec::new();
+        for (path, (count, size, mtime)) in dir_stats {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            if name.to_lowercase().contains(&needle) && folders.len() < 100 {
+                folders.push(SearchFolder { name: name.to_owned(), path, files: count, size, mtime });
+            }
+        }
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(Json(SearchResp { query, folders, files }))
+    })
+    .await
+}
+
+// ---- ZIP download (folder or batch selection) ----
+
+async fn zip_dir(State(s): State<Arc<Server>>, headers: HeaderMap, Query(q): Query<DirQuery>) -> ApiResult<Response> {
+    s.check(&headers)?;
+    let dir = clean_dir(&q.dir)?;
+    let d = dir.clone();
+    let entries = s.with_db(move |conn| Ok(files_under(conn, &d)?)).await?;
+    if entries.is_empty() {
+        return Err(ApiError::Status(StatusCode::NOT_FOUND, "folder has no files"));
+    }
+    let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
+    let items = entries
+        .into_iter()
+        .map(|entry| ZipItem { name: entry.path[skip..].to_owned(), entry })
+        .collect();
+    let name = if dir.is_empty() { "tide-files.zip".to_owned() } else { format!("{}.zip", dir.rsplit('/').next().unwrap_or("folder")) };
+    Ok(stream_zip(s, &name, items))
+}
+
+#[derive(Deserialize)]
+struct BatchTarget {
+    path: String,
+    #[serde(default)]
+    dir: bool,
+}
+
+#[derive(Deserialize)]
+struct ZipBatchReq {
+    items: Vec<BatchTarget>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn zip_batch(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<ZipBatchReq>,
+) -> ApiResult<Response> {
+    s.check(&headers)?;
+    if req.items.is_empty() || req.items.len() > 2000 {
+        return Err(ApiError::BadRequest("bad item list".into()));
+    }
+    let mut cleaned = Vec::with_capacity(req.items.len());
+    for it in req.items {
+        let p = clean_dir(&it.path)?;
+        if p.is_empty() {
+            return Err(ApiError::BadRequest("cannot batch-zip root".into()));
+        }
+        cleaned.push((p, it.dir));
+    }
+    let zip_items = s
+        .with_db(move |conn| {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for (path, is_dir) in cleaned {
+                let parent_len = path.rfind('/').map_or(0, |i| i + 1);
+                if is_dir {
+                    for entry in files_under(conn, &path)? {
+                        if seen.insert(path_key(&entry.path)) {
+                            let rel = entry.path[parent_len..].to_owned();
+                            out.push(ZipItem { name: rel, entry });
+                        }
+                    }
+                } else if let Some(entry) = entry_by_key(conn, &path_key(&path))?.filter(|e| !e.deleted) {
+                    if seen.insert(path_key(&entry.path)) {
+                        let rel = entry.path[parent_len..].to_owned();
+                        out.push(ZipItem { name: rel, entry });
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    if zip_items.is_empty() {
+        return Err(ApiError::Status(StatusCode::NOT_FOUND, "no files selected"));
+    }
+    let filename = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .map(|n| if n.ends_with(".zip") { n.to_owned() } else { format!("{n}.zip") })
+        .unwrap_or_else(|| "tide-download.zip".to_owned());
+    Ok(stream_zip(s, &filename, zip_items))
+}
+
+// ---- chunked / resumable web upload (Cloudflare-compatible) ----
+
+#[derive(Deserialize)]
+struct UploadInitReq {
+    path: String,
+    size: u64,
+    #[serde(default)]
+    mtime: Option<i64>,
+    #[serde(default)]
+    base: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct UploadInitResp {
+    id: String,
+    part_size: u64,
+}
+
+async fn upload_init(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<UploadInitReq>,
+) -> ApiResult<Json<UploadInitResp>> {
+    s.check(&headers)?;
+    let path = req.path.trim_matches('/').to_owned();
+    if !valid_path(&path) {
+        return Err(ApiError::BadRequest(format!("this name cannot be synced to Windows: {path}")));
+    }
+    let p = path.clone();
+    s.with_db(move |conn| {
+        if dav::is_dir(conn, &p)? {
+            return Err(ApiError::Status(StatusCode::CONFLICT, "这里已经有同名的文件夹"));
+        }
+        Ok(())
+    })
+    .await?;
+
+    let mut rand = [0u8; 12];
+    getrandom::fill(&mut rand).map_err(|e| ApiError::Internal(anyhow::anyhow!("getting random bytes: {e}")))?;
+    let id: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = s.chunks_dir.join("tmp").join(format!("part-{id}"));
+    tokio::fs::File::create(&tmp).await?;
+    let session = UploadSession {
+        path,
+        size: req.size,
+        mtime: req.mtime.unwrap_or_else(now_ms),
+        base: req.base,
+        tmp,
+        received: 0,
+        touched: now_ms(),
+    };
+    s.uploads.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), session);
+    Ok(Json(UploadInitResp { id, part_size: UPLOAD_PART_SIZE }))
+}
+
+#[derive(Deserialize)]
+struct UploadPartQuery {
+    id: String,
+    offset: u64,
+}
+
+#[derive(Serialize)]
+struct UploadPartResp {
+    received: u64,
+}
+
+async fn upload_part(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Query(q): Query<UploadPartQuery>,
+    body: Body,
+) -> ApiResult<Json<UploadPartResp>> {
+    s.check(&headers)?;
+    let (tmp, expected_size) = {
+        let mut ups = s.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = ups.get_mut(&q.id) else {
+            return Err(ApiError::Status(StatusCode::NOT_FOUND, "upload session not found"));
+        };
+        if q.offset > sess.size {
+            return Err(ApiError::BadRequest("offset past file size".into()));
+        }
+        sess.touched = now_ms();
+        (sess.tmp.clone(), sess.size)
+    };
+    let mut file = tokio::fs::OpenOptions::new().write(true).open(&tmp).await?;
+    file.seek(std::io::SeekFrom::Start(q.offset)).await?;
+    let mut written: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(frame) = stream.next().await {
+        let bytes = frame.map_err(|e| ApiError::BadRequest(format!("upload interrupted: {e}")))?;
+        written += bytes.len() as u64;
+        if written > MAX_PART_BYTES || q.offset + written > expected_size {
+            return Err(ApiError::BadRequest("part exceeds declared size".into()));
+        }
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    let end = q.offset + written;
+    let received = {
+        let mut ups = s.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = ups.get_mut(&q.id) else {
+            return Err(ApiError::Status(StatusCode::NOT_FOUND, "upload session not found"));
+        };
+        sess.received = sess.received.max(end);
+        sess.touched = now_ms();
+        sess.received
+    };
+    Ok(Json(UploadPartResp { received }))
+}
+
+#[derive(Deserialize)]
+struct UploadIdReq {
+    id: String,
+}
+
+async fn upload_finish(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<UploadIdReq>,
+) -> ApiResult<Json<CommitResp>> {
+    s.check(&headers)?;
+    let sess = {
+        let mut ups = s.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = ups.remove(&req.id) else {
+            return Err(ApiError::Status(StatusCode::NOT_FOUND, "upload session not found"));
+        };
+        sess
+    };
+    let res = async {
+        let meta = tokio::fs::metadata(&sess.tmp).await?;
+        if meta.len() != sess.size {
+            return Err(ApiError::BadRequest(format!(
+                "incomplete upload: got {} of {} bytes",
+                meta.len(),
+                sess.size
+            )));
+        }
+        let content = s.ingest_file(sess.tmp.clone()).await?;
+        let path = sess.path;
+        let mtime = sess.mtime;
+        let base = sess.base;
+        let version = s
+            .with_db(move |conn| {
+                if dav::is_dir(conn, &path)? {
+                    return Err(ApiError::Status(StatusCode::CONFLICT, "这里已经有同名的文件夹"));
+                }
+                let mut commit = content.commit_as(path, mtime);
+                match base {
+                    None => commit_entry(conn, &commit, true),
+                    Some(0) => match entry_by_key(conn, &path_key(&commit.path))? {
+                        Some(e) if !e.deleted => Err(ApiError::Conflict(Some(e))),
+                        _ => commit_entry(conn, &commit, true),
+                    },
+                    Some(base) => {
+                        commit.base_version = Some(base);
+                        commit_entry(conn, &commit, false)
+                    }
+                }
+            })
+            .await?;
+        s.publish(version);
+        Ok(Json(CommitResp { version }))
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&sess.tmp).await;
+    res
+}
+
+async fn upload_abort(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<UploadIdReq>,
+) -> ApiResult<StatusCode> {
+    s.check(&headers)?;
+    let sess = s.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&req.id);
+    if let Some(sess) = sess {
+        let _ = tokio::fs::remove_file(&sess.tmp).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- trash purge, manual GC & WebDAV password management ----
+
+#[derive(Deserialize)]
+struct PurgeReq {
+    /// Omit to empty the entire trash; set to permanently delete one trashed file.
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PurgeResp {
+    purged: u64,
+}
+
+async fn trash_purge(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<PurgeReq>,
+) -> ApiResult<Json<PurgeResp>> {
+    s.check(&headers)?;
+    let path = req.path;
+    let purged = s
+        .with_db(move |conn| {
+            let n = if let Some(p) = path {
+                conn.execute(
+                    "DELETE FROM history WHERE path = ?1 AND EXISTS (SELECT 1 FROM files WHERE path = ?1 AND deleted = 1)",
+                    [p],
+                )?
+            } else {
+                conn.execute(
+                    "DELETE FROM history WHERE path IN (SELECT path FROM files WHERE deleted = 1)",
+                    [],
+                )?
+            };
+            Ok(n as u64)
+        })
+        .await?;
+    Ok(Json(PurgeResp { purged }))
+}
+
+#[derive(Serialize)]
+struct GcResp {
+    chunks: u64,
+    bytes: u64,
+}
+
+async fn run_gc(State(s): State<Arc<Server>>, headers: HeaderMap) -> ApiResult<Json<GcResp>> {
+    s.check(&headers)?;
+    let s2 = s.clone();
+    let (chunks, bytes) = tokio::task::spawn_blocking(move || s2.gc())
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+        .map_err(ApiError::Internal)?;
+    Ok(Json(GcResp { chunks, bytes }))
+}
+
+#[derive(Serialize)]
+struct DavPasswordItem {
+    name: String,
+    dir: String,
+    read_only: bool,
+    created: i64,
+}
+
+async fn dav_list(State(s): State<Arc<Server>>, headers: HeaderMap) -> ApiResult<Json<Vec<DavPasswordItem>>> {
+    s.check(&headers)?;
+    let list = s
+        .with_db(|conn| dav::list_passwords_in(conn).map_err(ApiError::Internal))
+        .await?;
+    Ok(Json(
+        list.into_iter()
+            .map(|p| DavPasswordItem { name: p.name, dir: p.dir, read_only: p.read_only, created: p.created })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DavAddReq {
+    name: String,
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+#[derive(Serialize)]
+struct DavAddResp {
+    name: String,
+    password: String,
+    dir: String,
+    read_only: bool,
+}
+
+async fn dav_add(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<DavAddReq>,
+) -> ApiResult<Json<DavAddResp>> {
+    s.check(&headers)?;
+    let name = req.name.trim().to_owned();
+    let dir = req.dir.trim_matches('/').to_owned();
+    let read_only = req.read_only;
+    let n2 = name.clone();
+    let d2 = dir.clone();
+    let password = s
+        .with_db(move |conn| dav::add_password_in(conn, &n2, &d2, read_only).map_err(|e| ApiError::BadRequest(e.to_string())))
+        .await?;
+    Ok(Json(DavAddResp { name, password, dir, read_only }))
+}
+
+#[derive(Deserialize)]
+struct DavRemoveReq {
+    name: String,
+}
+
+async fn dav_remove(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    Json(req): Json<DavRemoveReq>,
+) -> ApiResult<StatusCode> {
+    s.check(&headers)?;
+    let name = req.name;
+    let removed = s
+        .with_db(move |conn| dav::remove_password_in(conn, &name).map_err(ApiError::Internal))
+        .await?;
+    if !removed {
+        return Err(ApiError::Status(StatusCode::NOT_FOUND, "password not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

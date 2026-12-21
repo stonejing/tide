@@ -1,98 +1,216 @@
+<div align="center">
+
 # Tide
 
-超轻量的增量同步盘：Linux 服务端 + Windows 客户端，全部用 Rust 写。思路和坚果云、Seafile、OneDrive 一样：本地有一个同步文件夹，改动会自动双向同步；另外附带一个网页端，用来浏览、上传、下载、新建、重命名、移动、编辑、删除和找回文件。
+**Ultra-lightweight self-hosted sync drive & personal cloud — written in Rust.**
+
+*OneDrive-style Windows On-Demand Files · FastCDC block-level dedup · Embedded Web UI · Share Links · Scoped WebDAV — all in one single binary under 150 MB RAM.*
 
 [![CI](https://github.com/stonejing/tide/actions/workflows/ci.yml/badge.svg)](https://github.com/stonejing/tide/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/stonejing/tide)](https://github.com/stonejing/tide/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## 快速开始
+**English** · [简体中文](README.zh-CN.md) · [Deployment Guide](docs/部署.md) · [User Guide](docs/使用说明.md)
 
-文件存在你自己的服务器上，没有公共服务。
+<br>
 
-1. **服务端**：在 Linux 服务器上运行下面的命令，最后会显示访问令牌。想用 Docker 并自动配好 HTTPS，见 [部署说明](docs/部署.md)。
+<img src="docs/images/desktop.png" alt="Tide Windows Desktop Client" width="820">
 
+</div>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/web.png" alt="Tide Embedded Web UI" width="100%">
+      <br><sub><b>Zero-dependency Web UI</b> — global search, sorting, batch ZIP, chunked upload, WebDAV &amp; GC console</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/share.png" alt="Tide Public Share Link" width="100%">
+      <br><sub><b>Public Share Links</b> — read-only file &amp; folder sharing with optional password, expiry &amp; inline preview</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Why Tide?
+
+Most self-hosted drives force an uncomfortable trade-off: **Nextcloud / OwnCloud** require PHP, databases, Redis, and gigabytes of RAM just to sync your personal files; **Syncthing** is lightweight and reliable, but has no central Web UI, no Windows On-Demand placeholders, no WebDAV, and no share links.
+
+**Tide** combines the best of both worlds for individuals who want a fast, rock-solid personal cloud that runs effortlessly on a \$3/month VPS, a Raspberry Pi, or a home NAS:
+
+| Capability | **Tide** | Nextcloud | Seafile | Syncthing |
+| --- | :---: | :---: | :---: | :---: |
+| **Memory footprint** | **~20–150 MB** | 500 MB – 2 GB+ | 300 MB – 1 GB | ~50–150 MB |
+| **Server deployment** | **1 binary / 1 container** | App + DB + Redis | Multi-service stack | 1 binary |
+| **Windows On-Demand Files** *(Explorer cloud icons)* | **Native (Cloud Files API)** | Beta / Heavy | SeaDrive client | ❌ |
+| **Block-level delta sync & dedup** | **FastCDC + BLAKE3** | Whole-file | ✅ | Block-level |
+| **Built-in Web UI & media preview** | **Zero-dep embedded** | ✅ | ✅ | ❌ |
+| **Public Share Links** *(password + expiry)* | **✅** | ✅ | ✅ | ❌ |
+| **Scoped WebDAV** *(Obsidian / Zotero / rclone)* | **✅** | ✅ | Extra service | ❌ |
+| **Zero lock-in plain-file export** | **`tide-server export`** | Plain files | FUSE / export | Plain files |
+
+---
+
+## Quick Start
+
+Your files live strictly on your own machine — Tide has no central cloud service.
+
+### Try It in 30 Seconds (Docker, no domain needed)
+
+```bash
+docker run -d --name tide -p 18130:18130 -v tide-data:/data ghcr.io/stonejing/tide-server:latest
+docker exec tide tide-server token
+```
+
+Open `http://localhost:18130` (or `http://<your-lan-ip>:18130`) and sign in with the printed token.
+
+### Production Deployment (Automatic HTTPS with Docker + Caddy)
+
+Point your domain's DNS to your server (ports `80` and `443` open), then run:
+
+```bash
+mkdir tide && cd tide
+base=https://raw.githubusercontent.com/stonejing/tide/main/deploy
+curl -fsSLO $base/docker-compose.yml
+curl -fsSL $base/.env.example -o .env
+nano .env                                      # set TIDE_DOMAIN to your domain
+docker compose up -d
+docker compose exec tide tide-server token     # print your access token
+```
+
+### Bare-Metal Linux (One-Line systemd Installer)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/stonejing/tide/main/deploy/install.sh | sudo sh
+```
+
+- Verifies SHA256 checksums, creates a dedicated `tide` user, generates a token, enables systemd, and binds `127.0.0.1:18130` (put Caddy or nginx in front, or pass `--listen 0.0.0.0:18130` for LAN).
+- Re-running the same command upgrades safely and automatically rolls back if the new binary fails health checks.
+
+### NAS & No-Public-IP Friendly (Synology / fnOS / 1Panel / Cloudflare Tunnel / Tailscale)
+
+- **Automatic permissions**: Set `PUID` and `PGID` (default `10001:10001`) and bind any host folder to `/data` — the container automatically aligns directory ownership on startup.
+- **Panel-friendly env config**: Pass `TIDE_TOKEN` directly as an environment variable if you prefer configuring via Docker UI panels.
+- **Cloudflare Tunnel / Proxy compatible**: Web uploads over 4 MiB automatically upload in 4 MiB chunks with retry, so large files work smoothly behind Cloudflare's 100 MB proxy cap.
+
+### Install the Client
+
+1. **Windows Desktop (On-Demand Sync)**: Download `Tide-Setup-<version>.exe` from [Releases](https://github.com/stonejing/tide/releases/latest), install (no admin required), and enter your server URL and token.
+2. **CLI Client (Linux & Windows)**: Download `tide-cli` from [Releases](https://github.com/stonejing/tide/releases/latest) for headless servers or scripting:
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/stonejing/tide/main/deploy/install.sh | sudo sh
+   TIDE_TOKEN=<your-token> ./tide --server https://your-domain --folder ~/Tide
    ```
+3. **macOS / Mobile**: Open your server URL in any browser — the Web UI works as a responsive **PWA** ("Add to Home Screen").
 
-2. **客户端**：在 [Releases](https://github.com/stonejing/tide/releases/latest) 下载 `Tide-Setup-版本号.exe`，安装后填自己的服务器地址和令牌。
+> See [docs/部署.md](docs/部署.md) for reverse-proxy templates, offline installs, and NAS recipes, and [docs/使用说明.md](docs/使用说明.md) for day-to-day usage.
 
-部署、升级、发布新版本见 [docs/部署.md](docs/部署.md)；日常使用、服务器维护和找回文件见 [docs/使用说明.md](docs/使用说明.md)。
+---
 
+## Key Features
+
+### Native Windows On-Demand Files (Like OneDrive)
+- Registers sync folders through the **Windows Cloud Files API** (`crates/cloud`).
+- Remote files appear instantly in File Explorer as zero-byte placeholders with native status badges (cloud = online-only, green check = available locally, solid check = always keep).
+- Right-click **Always keep on this device** or **Free up space** directly in Explorer.
+- Sync multiple folders to different server directories without duplicating files; coexists cleanly with OneDrive-managed folders.
+
+### Fast, Conflict-Safe Incremental Sync
+- **Content-defined chunking (FastCDC + BLAKE3)**: Files are split into ~1 MiB chunks (`256 KiB` – `4 MiB`). Edits only transfer changed chunks; identical content across files and versions is stored once.
+- **Instant push via long polling**: Clients follow a global monotonic change sequence (`GET /api/changes?since=N&wait=50`) with near-zero idle overhead.
+- **Optimistic concurrency & three-way merge**: Concurrent edits never silently overwrite each other — conflicting local edits are preserved as `name (conflict device time).ext` and uploaded so neither version is lost. Edit always wins over delete.
+- **Custom `.tideignore`**: Drop a `.tideignore` file (gitignore-style rules: `node_modules/`, `*.log`, `/dist/`, `!important.log`) in your sync root to skip build artifacts and caches without deleting already-synced files on the server.
+- **Safety nets**: Atomic temp-file writes, remote deletions go to the Windows Recycle Bin, refuses to wipe the server if a mounted drive suddenly appears empty, and skips files modified within the last 2 seconds.
+
+### Zero-Dependency Embedded Web UI & Online Management
+- Compiled straight into the `tide-server` binary — zero CDN calls, automatic Light/Dark mode, and PWA manifest.
+- **Full file management**: Global filename search across the whole drive, sortable columns, drag-and-drop file/folder upload, **4 MiB resumable chunked uploads**, multi-select batch Move / Delete / **streaming ZIP download**, and one-click folder ZIP download.
+- **Rich in-browser preview & editing**:
+  - Rendered **Markdown** (tables, task lists, relative links & images), code/text/JSON (auto-formatted, UTF-8 + GBK detection), image gallery with `←`/`→` keyboard navigation, PDF, audio, and video (including **MPEG-TS to HLS** playback via embedded `hls.js`).
+  - Online text/Markdown editor with `Ctrl+S` save and optimistic conflict detection.
+- **History & Trash**: Keeps recent versions per file (default 10) and deleted files in Trash (default 30 days) with one-click restore or permanent purge.
+- **Built-in Web Admin Console**: View storage usage & dedup savings, trigger manual GC, and create/revoke WebDAV passwords directly from the browser.
+
+### Public Share Links
+- Share any file or entire folder via read-only `/s/<id>` links without ever exposing your main access token.
+- Optional **password protection** (salted BLAKE3), **expiration** (1d / 7d / 30d / permanent), download counter, in-browser preview, and streaming ZIP download for shared folders.
+- Manage and instantly revoke active links in the Web UI's **Shares** tab.
+
+### Scoped WebDAV
+- Built-in WebDAV server at `/dav/` for **Obsidian**, **Zotero**, **rclone**, and custom scripts.
+- Issue per-app credentials scoped to a specific folder and/or **read-only** mode — via the Web UI or CLI (`tide-server dav add obsidian --dir Notes --read-only`).
+
+### Zero Lock-In & Data Integrity Tools
+Your data is never trapped inside Tide's chunk store:
+```bash
+# Reconstruct every live file into a plain directory tree (safe while running)
+tide-server --data /srv/tide export /mnt/backup/plain-files
+
+# Verify every stored chunk against its BLAKE3 hash (detect bit-rot)
+tide-server --data /srv/tide verify
+
+# Zero-downtime online hot backup of the SQLite index (VACUUM INTO)
+tide-server --data /srv/tide backup /mnt/backup/tide-2026.db
 ```
+
+---
+
+## Configuration Reference
+
+All server options can be set via CLI flags or environment variables:
+
+| Environment Variable | CLI Flag | Default | Description |
+| --- | --- | --- | --- |
+| `TIDE_DATA` | `--data` | `/srv/tide` (`/data` in Docker) | Index (`tide.db`) and chunk store (`chunks/`) |
+| `TIDE_LISTEN` | `serve --listen` | `127.0.0.1:18130` (`0.0.0.0:18130` in Docker) | Bind address and port |
+| `TIDE_TOKEN` | `--token` | *(unset)* | Fixed access token (16+ chars); overrides token file |
+| `TIDE_TOKEN_FILE` | `--token-file` | `/etc/tide/token` (`/data/token` in Docker) | Path to auto-generated access token file |
+| `TIDE_HISTORY_VERSIONS` | `--history-versions` | `10` | Previous versions retained per file |
+| `TIDE_TRASH_DAYS` | `--trash-days` | `30` | Days deleted files stay in Trash before GC |
+| `PUID` / `PGID` | *(Docker only)* | `10001` / `10001` | UID/GID used to own `/data` and run `tide-server` |
+
+---
+
+## Scope & Known Limitations
+
+Tide is deliberately designed to stay tiny, predictable, and maintenance-free:
+
+- **Single primary user**: One main access token for full sync (use **Share Links** to send files to others, and **Scoped WebDAV** passwords for apps or read-only folder access).
+- **Empty folders**: Visible in Web UI and WebDAV, but desktop sync only syncs folders once they contain files.
+- **Desktop GUI**: Pre-built installer currently ships for Windows 10/11 (Cloud Files API); Linux and Windows CLI sync clients are provided in Releases.
+
+---
+
+## Project Layout & Building from Source
+
+```text
 crates/
-  proto/    协议类型和路径规则（服务端和客户端共用）
-  server/   服务端：块存储 + SQLite 索引 + 变更流 + 网页前端（web/index.html 编进二进制）
-  sync/     客户端同步引擎：扫描、切块、三方合并、传输、后台服务
-  cli/      命令行客户端 `tide`（无界面运行或调试用）
-desktop/    Windows 桌面客户端（nsh 界面，单独的 cargo workspace）
-deploy/     服务端安装脚本、Docker、systemd、nginx 和 Caddy 配置
+  proto/    Shared wire protocol and cross-platform path validation rules
+  server/   Single-binary server: chunk store, SQLite index, change feed, Web UI, Share Links, WebDAV, streaming ZIP
+  sync/     Client sync engine: FastCDC chunking, .tideignore, three-way merge, background runner
+  cloud/    Windows Cloud Files API (on-demand placeholders & Explorer integration)
+  cli/      Headless CLI sync client (`tide`)
+desktop/    Windows desktop app (nsh UI, separate Cargo workspace)
+deploy/     systemd installer, Dockerfile, docker-compose, Caddy & nginx configs
 ```
 
-## 工作原理
+Build and test:
 
-- **按内容切块**：文件用 FastCDC 切成约 1 MiB 的块（最小 256 KiB，最大 4 MiB），以 BLAKE3 哈希命名存储。文件改了一部分时只上传变化的那几块；不同文件里相同的内容只存一份。下载时也会先复用本地旧版本里已有的块。
-- **变更流**：服务端每次改动（新版本或删除）都分配一个全局递增的版本号。客户端记住自己读到哪个版本（游标），通过 `GET /api/changes?since=N&wait=50` 长轮询拿到新改动，服务端有变化时几乎立刻推到客户端，空闲时开销很小。
-- **乐观并发**：提交时带上本地版本是基于哪个服务端版本改出来的（`base_version`）。如果服务端在这期间已经有了新版本，就返回 409，不会覆盖别人的修改。
-- **三方合并**：客户端在本地 SQLite 里记录每个文件上次和服务端一致时的状态（版本、哈希、本地大小和修改时间），据此判断是哪一边改了：
-  - 只有一边改了：采用改动的那一边。
-  - 两边改成了相同内容：什么也不做。
-  - 两边改得不一样：服务端的版本保留原文件名，本地版本另存为 `名字 (conflict 设备名 时间).扩展名`，然后也上传上去，两份都不丢。
-  - 一边编辑、另一边删除：保留编辑后的文件。
-- **安全措施**：
-  - 下载先写到临时文件，写完再改名替换，任何时候都不会出现写了一半的文件。
-  - 服务端删除文件后，本地对应的文件移到回收站，不直接删除。
-  - 文件夹突然变空（比如移动硬盘没插好）时拒绝把删除同步上去。
-  - 有文件读不到时，这一轮不同步删除。
-  - 最近 2 秒内被修改过的文件先跳过，等下一轮再传。
-- **历史版本和回收站**：每个文件在服务端保留最近 10 个历史版本，删除的文件在回收站保留 30 天，网页端可以下载或恢复。不再被引用的块会被自动清理（每 6 小时检查一次）。
-- **网页端预览**：点文件名直接在浏览器里看：Markdown 在浏览器里排版，文本、代码、JSON、图片、PDF、音视频都能直接打开，视频可以拖进度。TS 视频由服务端找出关键帧的位置，列成 HLS 播放列表，再由内嵌的 [hls.js](https://github.com/video-dev/hls.js) 播放。渲染和转封装全在浏览器里完成，服务端只负责传文件。
-- **Windows 文件名规则**：服务端拒绝 Windows 上不能用的文件名（如 `<>:"|?*`、`CON` 等保留名、以点或空格结尾）。只差大小写的两个路径视为同一个文件。
+```bash
+# Run all workspace tests (server, Web UI, Share Links, WebDAV, sync engine, Cloud Files API on Windows)
+cargo test --workspace --locked
 
-## 从源码编译
+# Build Linux server binary (Web UI is embedded)
+cargo build --release -p tide-server
 
-服务端（Linux）：`cargo build --release -p tide-server`。网页端编进同一个程序里，`deploy/` 下有 systemd、nginx、Caddy 和 Docker 的配置。
-
-桌面客户端（Windows）：`cargo run --release --manifest-path desktop/Cargo.toml` 启动，`desktop/installer/build.ps1` 打包成安装程序（需要 NSIS）。编译时设环境变量 `TIDE_SERVER` 可以让它默认填好某个服务器的地址。
-
-命令行客户端：
-
-```powershell
-cargo run --release -p tide-cli -- --server https://你的域名 --token-file token.txt --folder D:\Tide
+# Run Windows desktop client
+cargo run --release --manifest-path desktop/Cargo.toml
 ```
 
-改界面时用预览模式：调试版设了环境变量 `TIDE_PREVIEW`（比如 `overview,dark`，取值见 `desktop/src/preview.rs`）就只显示假数据，不读写设置、不联网，也不碰 Windows 的同步根。不要用“换一个 `%APPDATA%`”的办法试运行：启动时会注销设置里没有的同步根，正在用的那些也会被注销。
+> Tip for UI development on Windows: run debug builds with `TIDE_PREVIEW=overview,dark` (see `desktop/src/preview.rs`) to preview with mock data without touching real config or Windows sync roots.
 
-### 多个同步文件夹
+---
 
-桌面端第一次连接和点侧边栏的“+”添加文件夹时，都可以浏览服务器上的目录，选一个同步到本机的某个位置（不填就是整个服务器；命令行用 `--remote 目录名`）。可以添加多个文件夹；对应整个服务器的那个会跳过其他文件夹对应的目录，同一份文件不会在本机同步两遍。OneDrive 管理的文件夹（比如被 OneDrive 接管的“文档”）也能添加：Windows 不允许同步根嵌套，这类文件夹完整同步，不做按需下载。
+## License
 
-### 按需下载（Windows，和 OneDrive 一样）
-
-桌面端默认把同步文件夹注册成 Windows 的云文件同步根（`crates/cloud`，基于 Cloud Files API）：
-
-- 服务器上的文件先以占位符出现：有名字、大小、日期，不占空间；打开时才从服务器下载
-- 资源管理器里有状态图标（云 = 仅在线，绿勾 = 本机有）；每个文件夹在导航栏里有自己的入口（Windows 注册同步根时自动加的，已打开的资源管理器窗口要重开才看得到）
-- 右键“始终保留在此设备上”会下载并一直保留；“释放空间”把内容删掉、留下占位符
-- 同步文件夹必须在 NTFS 分区上，且不能放在 AppData/Temp 里；不满足时自动退回为全量下载
-- 应用退出后占位符还在，但打不开，直到 Tide 再次运行
-- 设置页里可以关掉按需下载、最小化到托盘、开机自启，以及“断开此电脑”（会移除本机的占位符，已下载的文件保留）
-
-## 测试
-
-```powershell
-cargo test
-```
-
-`crates/cloud/tests/ondemand.rs` 在真实的 Cloud Files API 上测试：占位符、打开时下载、释放空间、始终保留、服务器更新、本地编辑上传、删除。
-
-`crates/server/tests/dav.rs` 通过真实的 HTTP 测试 WebDAV：密码和权限范围、上传下载和断点读取、条件请求、文件夹、复制和移动、锁、属性。
-
-`crates/server/tests/web.rs` 测试网页端的文件操作：新建文件夹、新建和编辑文件（编辑期间被别处改过时拒绝保存）、重命名和移动、删除、回收站。
-
-`crates/sync/tests/sync.rs` 会在进程内启动一个真实的服务端，用两个客户端各自的临时文件夹跑这些场景：双向同步、只上传改动的块、删除同步、冲突副本、编辑优先于删除、两边新建了内容相同的文件、文件夹被清空时的保护、错误的令牌、忽略临时文件和锁文件。
-
-## 还没做的
-
-- 空文件夹不会同步（只同步文件）
-- 网页端上传大文件时不支持断点续传（客户端同步按块传，中断后已经传完的块不用重传）
-- 只有一个令牌，也就是只支持一个用户
+[MIT](LICENSE)
